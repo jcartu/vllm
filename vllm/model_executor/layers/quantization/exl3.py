@@ -39,6 +39,10 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     MoEActivation,
     RoutedExperts,
+    apply_moe_activation,
+)
+from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
+    LoRAExpertsMixin,
 )
 from vllm.model_executor.layers.linear import (
     LinearBase,
@@ -93,12 +97,18 @@ def _is_draft_layer(layer: Any) -> bool:
     ``set_current_vllm_config`` has already exited and
     ``get_current_vllm_config_or_none()`` returns None -- so both name and
     layer-index inference silently fail. The substring fallback below covers
-    drafts built outside ``load_eagle_model``.
+    drafts built outside ``load_eagle_model``; layer 78 is the deployed MTP
+    layer and is always base-only even when constructed without the stamp.
     """
     stamped = getattr(layer, "exl3_is_draft", None)
-    if stamped is not None:
-        return bool(stamped)
+    if stamped:
+        return True
     name = str(getattr(layer, "layer_name", "") or getattr(layer, "prefix", ""))
+    if re.search(r"(?:^|\.)layers\.78(?:\.|$)", name):
+        return True
+    if stamped is not None:
+        return False
+    # Retain descriptive fallbacks for non-GLM draft implementations.
     return any(
         token in name
         for token in (".mtp", "mtp.", "nextn", "eagle", "draft", "speculator")
@@ -1121,12 +1131,17 @@ def _exl3_moe_weight_loader(
 _exl3_moe_weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
-class Exl3MoEMethod(FusedMoEMethodBase):
-    """Correctness MoE path: route, then use three dense EXL3 GEMMs/expert."""
+class Exl3MoEMethod(LoRAExpertsMixin, FusedMoEMethodBase):
+    """EXL3 routed experts with an optional adapter-aware staged path."""
 
     def __init__(self, quant_config: Exl3Config, moe) -> None:
         super().__init__(moe)
         self.quant_config = quant_config
+        self._lora_context = None
+
+    # FusedMoEWithLoRA uses this explicit capability to retain this quant
+    # method instead of replacing it with FusedMoEModularMethod.
+    supports_internal_lora = True
 
     def create_weights(
         self,
@@ -1173,9 +1188,10 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             # No silent fallback: a wrong capacity here puts the target and the
             # rank-sliced MTP draft on different plans with no error, which is
             # exactly the class of mismatch that corrupts only at scale.
-            if scheduler_config is None or getattr(
-                scheduler_config, "max_num_batched_tokens", None
-            ) is None:
+            if (
+                scheduler_config is None
+                or getattr(scheduler_config, "max_num_batched_tokens", None) is None
+            ):
                 raise ValueError(
                     "EXL3 rank-sliced MoE requires scheduler_config."
                     "max_num_batched_tokens to plan its Trellis arena; refusing to "
@@ -1695,8 +1711,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             max_trellis_m,
             block_m,
             (
-                f"trellis block_m={prefill_block_m} "
-                f"arena={prefill_arena_mib:.1f}MiB"
+                f"trellis block_m={prefill_block_m} arena={prefill_arena_mib:.1f}MiB"
                 if prefill_plan is not None
                 else "parity"
             ),
@@ -1705,6 +1720,335 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             topk,
         )
         return runtime
+
+    @staticmethod
+    def _require_adapter_stage_api(api: Any) -> None:
+        required = (
+            "Caps",
+            "plan",
+            "bind",
+            "run_fc1",
+            "activation_output",
+            "run_fc2",
+            "run_sum",
+        )
+        missing = [name for name in required if not callable(getattr(api, name, None))]
+        if missing:
+            raise RuntimeError(
+                "Adapter-aware EXL3 requires Sparkinfer staged Trellis symbols: "
+                + ", ".join(missing)
+            )
+
+    def _adapter_rank_sliced_runtime(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> dict[str, Any]:
+        max_batched_tokens = int(layer.exl3_max_num_batched_tokens)
+        if max_batched_tokens < MIN_CAPTURABLE_TRELLIS_M:
+            raise ValueError(
+                "Adapter-aware EXL3 requires a positive planned token capacity, "
+                f"got {max_batched_tokens}."
+            )
+        topk = int(topk_ids.shape[1])
+        block_m = _positive_env_int("VLLM_EXL3_TRELLIS_BLOCK_M", 8)
+        key = (
+            "adapter-aware",
+            _runtime_owner_token(self.quant_config, layer),
+            x.device.index,
+            x.dtype,
+            int(layer.exl3_hidden_size),
+            int(layer.exl3_intermediate_size_per_partition),
+            int(layer.local_num_experts),
+            topk,
+            max_batched_tokens,
+            MIN_CAPTURABLE_TRELLIS_M,
+            block_m,
+            layer.exl3_trellis_tile_config,
+        )
+        runtime = _RANK_SLICED_RUNTIMES.get(key)
+        if runtime is not None:
+            return runtime
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Adapter-aware EXL3 Trellis planning is prohibited during CUDA "
+                "graph capture; run an active-adapter eager profile first."
+            )
+
+        api = _load_sparkinfer_trellis()
+        self._require_adapter_stage_api(api)
+        try:
+            caps = api.Caps(
+                max_tokens=max_batched_tokens,
+                num_topk=topk,
+                num_experts=int(layer.local_num_experts),
+                hidden_size=int(layer.exl3_hidden_size),
+                intermediate_size=int(layer.exl3_intermediate_size_per_partition),
+                route_num_experts=int(layer.local_num_experts),
+                block_size_m=block_m,
+                trellis_bits=int(self.quant_config.bits),
+                tile_config=layer.exl3_trellis_tile_config,
+                input_dtype=x.dtype,
+                device=x.device,
+                adapter_aware=True,
+            )
+        except TypeError as exc:
+            raise RuntimeError(
+                "Adapter-aware EXL3 requires Sparkinfer Caps(adapter_aware=True)."
+            ) from exc
+        plan = api.plan(caps)
+        scratch_specs = plan.scratch_specs()
+        if not scratch_specs:
+            raise RuntimeError(
+                "Adapter-aware Sparkinfer Trellis plan returned no scratch storage."
+            )
+        scratch_spec = scratch_specs[0]
+        scratch = torch.empty(
+            scratch_spec.shape,
+            dtype=scratch_spec.dtype,
+            device=scratch_spec.device,
+        )
+
+        # Punica's tuner reads only these logical shapes. A single-element
+        # zero-stride backing gives it persistent 3D views without allocating
+        # full dummy expert weights or constructing proxies in each forward.
+        shape_storage = torch.empty(1, dtype=x.dtype, device=x.device)
+        hidden_size = int(layer.exl3_hidden_size)
+        intermediate_size = int(layer.exl3_intermediate_size_per_partition)
+        num_experts = int(layer.local_num_experts)
+        w1_shape = shape_storage.as_strided(
+            (num_experts, 2 * intermediate_size, hidden_size),
+            (0, 0, 0),
+        )
+        w2_shape = shape_storage.as_strided(
+            (num_experts, hidden_size, intermediate_size),
+            (0, 0, 0),
+        )
+        runtime = {
+            "api": api,
+            "plan": plan,
+            "scratch": scratch,
+            "max_batched_tokens": max_batched_tokens,
+            "min_m": MIN_CAPTURABLE_TRELLIS_M,
+            "topk": topk,
+            "shape_storage": shape_storage,
+            "w1_shape": w1_shape,
+            "w2_shape": w2_shape,
+        }
+        _RANK_SLICED_RUNTIMES[key] = runtime
+        logger.info_once(
+            "EXL3 adapter-aware runtime planned: m=%d..%d block_m=%d topk=%d",
+            MIN_CAPTURABLE_TRELLIS_M,
+            max_batched_tokens,
+            block_m,
+            topk,
+        )
+        return runtime
+
+    def _validate_adapter_lora_context(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk: int,
+    ):
+        ctx = self._lora_context
+        if ctx is None or ctx.no_lora:
+            raise RuntimeError(
+                "Adapter-aware EXL3 execution requires an active MoE LoRA context."
+            )
+        if self.quant_config.rank_sliced_metadata is None:
+            raise NotImplementedError(
+                "EXL3 MoE LoRA requires a rank-sliced Trellis checkpoint."
+            )
+        if self.moe.moe_parallel_config.use_ep or layer.expert_map is not None:
+            raise NotImplementedError(
+                "Adapter-aware EXL3 does not support expert parallelism or EPLB."
+            )
+        if x.dtype != torch.bfloat16:
+            raise TypeError(
+                f"Adapter-aware EXL3 supports BF16 activations only, got {x.dtype}."
+            )
+        if not ctx.fully_sharded:
+            raise NotImplementedError(
+                "Adapter-aware EXL3 requires fully_sharded_loras=True."
+            )
+        layer_tp_size = int(layer.exl3_tp_size)
+        if layer_tp_size != 4 or ctx.tp_size != 4:
+            raise NotImplementedError(
+                "Adapter-aware EXL3 initially supports TP4 only, "
+                f"got layer TP={layer_tp_size}, LoRA TP={ctx.tp_size}."
+            )
+        if ctx.tp_rank != int(layer.exl3_tp_rank):
+            raise RuntimeError(
+                "Adapter-aware EXL3 LoRA TP rank does not match the layer: "
+                f"context={ctx.tp_rank}, layer={layer.exl3_tp_rank}."
+            )
+        if ctx.w13_num_slices != 2:
+            raise NotImplementedError(
+                "Adapter-aware EXL3 requires gated gate/up LoRA slices."
+            )
+        if ctx.local_num_experts != int(layer.local_num_experts):
+            raise RuntimeError(
+                "Adapter-aware EXL3 LoRA expert count does not match the layer."
+            )
+        if ctx.top_k != topk:
+            raise RuntimeError(
+                "Adapter-aware EXL3 LoRA top-k does not match routing: "
+                f"context={ctx.top_k}, routes={topk}."
+            )
+        lora_stacks = (
+            ctx.w13_lora_a_stacked,
+            ctx.w13_lora_b_stacked,
+            ctx.w2_lora_a_stacked,
+            ctx.w2_lora_b_stacked,
+        )
+        if any(not stack for stack in lora_stacks) or any(
+            tensor.dtype != torch.bfloat16 for stack in lora_stacks for tensor in stack
+        ):
+            raise TypeError(
+                "Adapter-aware EXL3 requires non-empty BF16 MoE LoRA factors."
+            )
+        active_lora_ids = getattr(ctx.punica_wrapper, "active_lora_ids", None)
+        if active_lora_ids is None:
+            raise RuntimeError(
+                "Adapter-aware EXL3 requires host-resident active_lora_ids "
+                "from the Punica mapping."
+            )
+        if len(active_lora_ids) != 1:
+            raise NotImplementedError(
+                "Adapter-aware EXL3 supports exactly one active adapter, "
+                f"got {len(active_lora_ids)}."
+            )
+        return ctx
+
+    @staticmethod
+    def _check_adapter_stage_tensor(
+        name: str,
+        tensor: torch.Tensor,
+        expected_shape: tuple[int, ...],
+        expected_dtype: torch.dtype,
+        expected_stride: tuple[int, ...] | None = None,
+    ) -> None:
+        if not isinstance(tensor, torch.Tensor):
+            raise RuntimeError(
+                f"Sparkinfer {name} returned {type(tensor).__name__}, not a tensor."
+            )
+        if tuple(tensor.shape) != expected_shape or tensor.dtype != expected_dtype:
+            raise RuntimeError(
+                f"Sparkinfer {name} returned shape/dtype "
+                f"{tuple(tensor.shape)}/{tensor.dtype}; expected "
+                f"{expected_shape}/{expected_dtype}."
+            )
+        if expected_stride is not None and tuple(tensor.stride()) != expected_stride:
+            raise RuntimeError(
+                f"Sparkinfer {name} returned stride {tuple(tensor.stride())}; "
+                f"expected {expected_stride}."
+            )
+
+    def _apply_rank_sliced_lora(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        m = int(x.shape[0])
+        topk = int(topk_ids.shape[1])
+        ctx = self._validate_adapter_lora_context(layer, x, topk)
+        capacity = int(layer.exl3_max_num_batched_tokens)
+        if not MIN_CAPTURABLE_TRELLIS_M <= m <= capacity:
+            raise ValueError(
+                "Adapter-aware EXL3 batch exceeds its planned capacity: "
+                f"m={m}, supported={MIN_CAPTURABLE_TRELLIS_M}..{capacity}."
+            )
+        runtime = self._adapter_rank_sliced_runtime(layer, x, topk_ids)
+        if int(runtime["max_batched_tokens"]) != capacity:
+            raise RuntimeError(
+                "Adapter-aware EXL3 runtime capacity does not match the layer plan."
+            )
+
+        api = runtime["api"]
+        binding = api.bind(
+            runtime["plan"],
+            scratch=runtime["scratch"],
+            a=x,
+            weights=layer.exl3_trellis_weights,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        )
+        intermediate_size = int(layer.exl3_intermediate_size_per_partition)
+        hidden_size = int(layer.exl3_hidden_size)
+        route_count = m * topk
+
+        fc1 = api.run_fc1(binding=binding)
+        self._check_adapter_stage_tensor(
+            "run_fc1",
+            fc1,
+            (route_count, 2 * intermediate_size),
+            torch.bfloat16,
+            (2 * intermediate_size, 1),
+        )
+        (
+            sorted_token_ids_lora,
+            expert_ids_lora,
+            num_tokens_post_padded_lora,
+            token_lora_mapping,
+        ) = self.apply_w13_lora(
+            ctx,
+            y=fc1,
+            x=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            expert_map=None,
+            w1=runtime["w1_shape"],
+            w2=runtime["w2_shape"],
+            num_tokens=m,
+            top_k_num=topk,
+        )
+
+        activated = api.activation_output(binding=binding)
+        self._check_adapter_stage_tensor(
+            "activation_output",
+            activated,
+            (route_count, intermediate_size),
+            torch.bfloat16,
+            (intermediate_size, 1),
+        )
+        apply_moe_activation(MoEActivation.SILU, activated, fc1)
+
+        route_output = api.run_fc2(binding=binding, activated=activated)
+        self._check_adapter_stage_tensor(
+            "run_fc2",
+            route_output,
+            (route_count, hidden_size),
+            torch.bfloat16,
+            (hidden_size, 1),
+        )
+        self.apply_w2_lora(
+            ctx,
+            y=route_output.view(m, topk, hidden_size),
+            x=activated,
+            topk_weights=topk_weights,
+            sorted_token_ids_lora=sorted_token_ids_lora,
+            expert_ids_lora=expert_ids_lora,
+            num_tokens_post_padded_lora=num_tokens_post_padded_lora,
+            token_lora_mapping=token_lora_mapping,
+            num_tokens=m,
+            w1=runtime["w1_shape"],
+            w2=runtime["w2_shape"],
+            top_k_num=topk,
+            mul_routed_weight=False,
+        )
+
+        output = api.run_sum(binding=binding, route_output=route_output)
+        self._check_adapter_stage_tensor(
+            "run_sum",
+            output,
+            (m, hidden_size),
+            torch.float32,
+        )
+        return output.to(x.dtype)
 
     def _apply_rank_sliced(
         self,
@@ -1867,9 +2211,20 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
         ids = topk_ids.reshape(x_2d.shape[0], -1).contiguous()
         weights = topk_weights.reshape_as(ids).to(torch.float32).contiguous()
+        lora_context = self._lora_context
+        adapter_active = lora_context is not None and not lora_context.no_lora
+        base_only = not adapter_active or _is_draft_layer(layer)
         if self.quant_config.rank_sliced_metadata is not None:
-            output = self._apply_rank_sliced(layer, x_2d, weights, ids)
+            output = (
+                self._apply_rank_sliced(layer, x_2d, weights, ids)
+                if base_only
+                else self._apply_rank_sliced_lora(layer, x_2d, weights, ids)
+            )
             return output.reshape(*original_shape, output.shape[-1])
+        if not base_only:
+            raise NotImplementedError(
+                "Active EXL3 MoE adapters require a rank-sliced Trellis checkpoint."
+            )
 
         x_2d = x_2d.to(torch.float16)
         ids = ids.to(torch.long)

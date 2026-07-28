@@ -100,6 +100,7 @@ class LoRAExpertsMixin:
         w2: torch.Tensor,
         top_k_num: int,
         add_inputs: bool = True,
+        mul_routed_weight: bool = True,
     ) -> None:
         w2_lora_b_stacked = lora_context.w2_lora_b_stacked
         if lora_context.enable_moe_shared_loras:
@@ -130,4 +131,5 @@ class LoRAExpertsMixin:
             lora_context.tp_rank,
             lora_context.use_tuned_config,
             add_inputs=add_inputs,
+            mul_routed_weight=mul_routed_weight,
         )

@@ -60,6 +60,9 @@ def _get_lora_device(base_layer: nn.Module) -> torch.device:
     # INC WNA16 (AutoRound)
     elif hasattr(base_layer, "ark_linear"):
         return base_layer.ark_linear.qweight.device
+    # EXL3 routed experts keep their packed tensor on the container module.
+    elif hasattr(base_layer, "w13_trellis"):
+        return base_layer.w13_trellis.device
     # MoE layer
     elif hasattr(base_layer, "w2_weight"):
         return base_layer.w2_weight.device

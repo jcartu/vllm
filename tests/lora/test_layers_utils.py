@@ -33,6 +33,14 @@ def test_get_lora_device_ark_linear():
     assert _get_lora_device(base_layer) == base_layer.ark_linear.qweight.device
 
 
+def test_get_lora_device_exl3_routed_experts():
+    routed_experts = nn.Module()
+    routed_experts.w13_trellis = _param()
+    base_layer = nn.Module()
+    base_layer.routed_experts = routed_experts
+    assert _get_lora_device(base_layer) == routed_experts.w13_trellis.device
+
+
 def test_get_lora_device_unsupported_raises():
     base_layer = nn.Module()
     with pytest.raises(ValueError, match="Unsupported base layer"):
