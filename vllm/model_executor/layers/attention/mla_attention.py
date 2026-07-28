@@ -338,6 +338,49 @@ def _b12x_absorb_bmm_enabled() -> bool:
     return envs.VLLM_B12X_ABSORB_BMM
 
 
+def _unwrap_mla_kv_b_proj(layer: torch.nn.Module) -> torch.nn.Module:
+    """Return the quantized linear under an optional LoRA wrapper."""
+    while hasattr(layer, "base_layer") and hasattr(layer.base_layer, "quant_method"):
+        layer = layer.base_layer
+    return layer
+
+
+def _is_mla_kv_b_lora_active(kv_b_proj: object) -> bool:
+    """Read the host-side per-batch absorbed-MLA LoRA decision."""
+    is_active = getattr(kv_b_proj, "is_mla_kv_b_lora_active", None)
+    return bool(is_active()) if callable(is_active) else False
+
+
+def _project_mla_kv_b(
+    kv_b_proj: torch.nn.Module,
+    kv_c_normed: torch.Tensor,
+    qk_nope_head_dim: int,
+    v_head_dim: int,
+    *,
+    token_mapping_offset: int,
+    token_to_seq: torch.Tensor | None = None,
+    prefill_query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run kv_b from the registered module with an explicit LoRA token map."""
+    project = getattr(kv_b_proj, "project_mla_kv_b", None)
+    if callable(project):
+        return project(
+            kv_c_normed,
+            qk_nope_head_dim,
+            v_head_dim,
+            token_mapping_offset=token_mapping_offset,
+            token_to_seq=token_to_seq,
+            prefill_query_start_loc=prefill_query_start_loc,
+        )
+    result = kv_b_proj(kv_c_normed)
+    return result[0] if isinstance(result, tuple) else result
+
+
+def _use_absorbed_mla_optimization(enabled: bool, kv_b_lora_active: bool) -> bool:
+    """Keep an absorbed shortcut only when no post-absorption delta is needed."""
+    return enabled and not kv_b_lora_active
+
+
 def _find_linear_weight_device(layer: torch.nn.Module) -> torch.device | None:
     """Find the device that owns a linear layer's loaded weights.
 
@@ -347,8 +390,7 @@ def _find_linear_weight_device(layer: torch.nn.Module) -> torch.device | None:
     Returns:
         The loaded weight device, or ``None`` when the layer owns no tensors.
     """
-    while hasattr(layer, "base_layer") and hasattr(layer.base_layer, "quant_method"):
-        layer = layer.base_layer
+    layer = _unwrap_mla_kv_b_proj(layer)
 
     for name in ("weight", "qweight", "weight_packed"):
         weight = getattr(layer, name, None)
@@ -1034,6 +1076,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q_pe: torch.Tensor,
     ) -> torch.Tensor | None:
         """Fuse a qualified BF16/MXFP8 query BMM with query assembly."""
+        if not _use_absorbed_mla_optimization(
+            True, _is_mla_kv_b_lora_active(self.kv_b_proj)
+        ):
+            return None
+
         if self.is_aiter_triton_fp4_bmm_enabled or self.is_aiter_triton_fp8_bmm_enabled:
             return None
 
@@ -1211,6 +1258,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
 
+        kv_b_lora_active = _is_mla_kv_b_lora_active(self.kv_b_proj)
+
         ondemand_w_uv_capable = (
             getattr(self, "dcp_project_before_merge", False)
             and self.impl.dcp_world_size > 1
@@ -1227,7 +1276,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             1024,
         )
         use_ondemand_w_uv = (
-            ondemand_w_uv_capable
+            _use_absorbed_mla_optimization(ondemand_w_uv_capable, kv_b_lora_active)
             and attn_metadata.max_query_len > 1
             and num_mqa_tokens > project_before_merge_min_tokens
         )
@@ -1256,6 +1305,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache,
                 attn_metadata,
                 self._k_scale,
+                kv_b_proj=self.kv_b_proj,
+                token_mapping_offset=num_mqa_tokens,
                 output=mha_output[num_mqa_tokens:num_actual_toks],
                 output_scale=mha_output_scale,
             )
@@ -1267,6 +1318,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_q_nope, mqa_q_pe = mqa_q.split(
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
+            mqa_q_nope_token_major = mqa_q_nope
 
             # Convert from (B, N, P) to (N, B, P)
             mqa_q_nope = mqa_q_nope.transpose(0, 1)
@@ -1344,6 +1396,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
 
             if fused_mqa_q is None:
+                if kv_b_lora_active:
+                    apply_query_correction = getattr(
+                        self.kv_b_proj, "apply_mla_kv_b_lora_query", None
+                    )
+                    if not callable(apply_query_correction):
+                        raise NotImplementedError(
+                            "The active kv_b LoRA layer cannot correct absorbed "
+                            "MLA queries."
+                        )
+                    apply_query_correction(
+                        mqa_q_nope_token_major,
+                        mqa_ql_nope,
+                        self.qk_nope_head_dim,
+                        self.v_head_dim,
+                    )
                 if fp8_attention and self.impl.supports_quant_query_input:
                     assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
                     assert mqa_ql_nope.shape[1] == mqa_q_pe.shape[1]
@@ -1611,7 +1678,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 else:
                     mqa_output_slice.copy_(attn_out.reshape(mqa_output_slice.shape))
             else:
-                self._v_up_proj(attn_out, out=mqa_output_slice)
+                self._v_up_proj(
+                    attn_out,
+                    out=mqa_output_slice,
+                    kv_b_lora_active=kv_b_lora_active,
+                )
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -1747,8 +1818,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         return True
 
     def _dequant_b12x_absorbed_pair(self) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = self.kv_b_proj.weight
-        weight_scale = self.kv_b_proj.weight_scale
+        kv_b_proj = _unwrap_mla_kv_b_proj(self.kv_b_proj)
+        weight = kv_b_proj.weight
+        weight_scale = kv_b_proj.weight_scale
         if weight_scale.dtype != torch.float8_e8m0fnu:
             weight_scale = weight_scale.view(torch.float8_e8m0fnu)
         dequant = weight.to(torch.bfloat16) * weight_scale.to(
@@ -1971,43 +2043,77 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             dcp_replicated=dcp_replicated,
         )
 
-    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
-        # Convert from (B, N, L) to (N, B, L)
-        x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
-        out = out.view(-1, self.num_heads, self.v_head_dim)
+    def _v_up_proj(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        kv_b_lora_active: bool | None = None,
+    ) -> None:
+        x_token_major = x.view(-1, self.num_heads, self.kv_lora_rank)
+        out_token_major = out.view(-1, self.num_heads, self.v_head_dim)
+        # Convert from (B, N, L) to (N, B, L).
+        x_head_major = x_token_major.transpose(0, 1)
         if self.is_aiter_triton_fp4_bmm_enabled:
-            out = rocm_aiter_ops.batched_gemm_a16wfp4(
-                x,
+            rocm_aiter_ops.batched_gemm_a16wfp4(
+                x_head_major,
                 self.W_V,
                 self.W_V_scale,
-                out,
+                out_token_major,
                 transpose_bm=True,
                 prequant=True,
                 y_scale=None,
             )
-            x = out.view(-1, self.num_heads * self.v_head_dim)
         elif self.is_aiter_triton_fp8_bmm_enabled:
-            # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            x = rocm_aiter_ops.triton_fp8_bmm(
-                x, self.W_V, self.W_V_scale, group_size=128, transpose_bm=True, YQ=out
+            # Multiply + Transpose (N, B, L) x (N, L, V)
+            # -> (N, B, V) -> (B, N, V).
+            rocm_aiter_ops.triton_fp8_bmm(
+                x_head_major,
+                self.W_V,
+                self.W_V_scale,
+                group_size=128,
+                transpose_bm=True,
+                YQ=out_token_major,
             )
         elif getattr(self, "_use_b12x_absorb_bmm", False):
-            if x.shape[1] <= _B12X_ABSORB_BMM_MAX_M:
+            if x_head_major.shape[1] <= _B12X_ABSORB_BMM_MAX_M:
                 run_b12x_mxfp8_bmm(
-                    x,
+                    x_head_major,
                     self._b12x_absorb_uv_rhs,
-                    out.transpose(0, 1),
+                    out_token_major.transpose(0, 1),
                     b_major="k",
                 )
             else:
                 torch.bmm(
-                    x,
+                    x_head_major,
                     self._dequant_b12x_absorbed_pair()[1],
-                    out=out.transpose(0, 1),
+                    out=out_token_major.transpose(0, 1),
                 )
         else:
-            # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+            # Multiply + Transpose (N, B, L) x (N, L, V)
+            # -> (N, B, V) -> (B, N, V).
+            torch.bmm(
+                x_head_major,
+                self.W_UV,
+                out=out_token_major.transpose(0, 1),
+            )
+
+        if kv_b_lora_active is None:
+            kv_b_lora_active = _is_mla_kv_b_lora_active(self.kv_b_proj)
+        if kv_b_lora_active:
+            apply_value_correction = getattr(
+                self.kv_b_proj, "apply_mla_kv_b_lora_value", None
+            )
+            if not callable(apply_value_correction):
+                raise NotImplementedError(
+                    "The active kv_b LoRA layer cannot correct absorbed MLA values."
+                )
+            apply_value_correction(
+                x_token_major,
+                out_token_major,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+            )
 
     def _v_up_proj_bmm(
         self,
@@ -3045,6 +3151,16 @@ def reorg_kvcache(
     return reorganized_kv_c_normed, reorganized_k_pe
 
 
+def _flatten_mla_dcp_kv_c(kv_c_normed: torch.Tensor) -> torch.Tensor:
+    """Remove only the singleton MLA head introduced by DCP cache gather."""
+    if kv_c_normed.ndim != 3 or kv_c_normed.shape[1] != 1:
+        raise ValueError(
+            "DCP MLA context must have shape [tokens, 1, kv_lora_rank], "
+            f"got {tuple(kv_c_normed.shape)}."
+        )
+    return kv_c_normed.squeeze(1)
+
+
 class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
     """
     Shared MLA base providing dense-MHA prefill (via the selected
@@ -3117,6 +3233,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
+        kv_b_proj: torch.nn.Module,
+        token_mapping_offset: int,
     ):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
@@ -3173,22 +3291,29 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             # model dtype input and will quantize internally.
             # For quantized layers (AWQ/GPTQ) that lack a .weight attribute,
             # use params_dtype which is the expected input dtype.
-            _kv_b_proj_w_dtype = (
-                self.kv_b_proj.weight.dtype
-                if hasattr(self.kv_b_proj, "weight")
-                else self.kv_b_proj.params_dtype
+            base_kv_b_proj = _unwrap_mla_kv_b_proj(kv_b_proj)
+            kv_b_proj_w_dtype = (
+                base_kv_b_proj.weight.dtype
+                if hasattr(base_kv_b_proj, "weight")
+                else base_kv_b_proj.params_dtype
             )
             # For NVFP4, weights are packed uint8 — keep input in model dtype
             # since the NVFP4 linear layer quantizes internally.
             if (
-                use_fp8_prefill or _kv_b_proj_w_dtype != current_platform.fp8_dtype()
-            ) and _kv_b_proj_w_dtype != torch.uint8:
-                kv_c_normed = kv_c_normed.to(self.kv_b_proj.weight.dtype)
+                use_fp8_prefill or kv_b_proj_w_dtype != current_platform.fp8_dtype()
+            ) and kv_b_proj_w_dtype != torch.uint8:
+                kv_c_normed = kv_c_normed.to(kv_b_proj_w_dtype)
 
             k_pe = workspace[:toks][..., self.kv_lora_rank :].unsqueeze(1)
-            kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
+            kv_nope = _project_mla_kv_b(
+                kv_b_proj,
+                kv_c_normed,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+                token_mapping_offset=token_mapping_offset,
+                token_to_seq=prefill_metadata.chunked_context.token_to_seq[i][:toks],
+                prefill_query_start_loc=prefill_metadata.query_start_loc,
+            ).view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
 
             # To Do: Use epilogue of kv_b_proj to generate fp8 kv_nope.
             if use_fp8_prefill:
@@ -3234,6 +3359,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
         dcp_world_size: int,
+        kv_b_proj: torch.nn.Module,
+        token_mapping_offset: int,
     ):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
@@ -3328,20 +3455,30 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                 chunk_idx=i,
                 toks=toks,
             )
+            kv_c_normed = _flatten_mla_dcp_kv_c(kv_c_normed)
 
+            base_kv_b_proj = _unwrap_mla_kv_b_proj(kv_b_proj)
             kv_b_proj_w_dtype = (
-                self.kv_b_proj.weight.dtype
-                if hasattr(self.kv_b_proj, "weight")
-                else self.kv_b_proj.params_dtype
+                base_kv_b_proj.weight.dtype
+                if hasattr(base_kv_b_proj, "weight")
+                else base_kv_b_proj.params_dtype
             )
             if (
                 use_fp8_prefill or kv_b_proj_w_dtype != current_platform.fp8_dtype()
             ) and kv_b_proj_w_dtype != torch.uint8:
                 kv_c_normed = kv_c_normed.to(kv_b_proj_w_dtype)
 
-            kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
+            kv_nope = _project_mla_kv_b(
+                kv_b_proj,
+                kv_c_normed,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+                token_mapping_offset=token_mapping_offset,
+                token_to_seq=prefill_metadata.chunked_context.token_to_seq[i][
+                    : kv_c_normed.shape[0]
+                ],
+                prefill_query_start_loc=prefill_metadata.query_start_loc,
+            ).view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
             if use_fp8_prefill:
                 kv_nope = kv_nope.to(prefill_metadata.q_data_type)
                 k_pe = k_pe.to(prefill_metadata.q_data_type)
@@ -3386,6 +3523,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
+        kv_b_proj: torch.nn.Module,
+        token_mapping_offset: int,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:
@@ -3405,9 +3544,13 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             "Fused FP8 output is only wired for the non-chunked-context path"
         )
 
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
+        kv_nope = _project_mla_kv_b(
+            kv_b_proj,
+            kv_c_normed,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+            token_mapping_offset=token_mapping_offset,
+        ).view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         k = self._concat_k_nope_k_pe(k_nope, k_pe)
 
@@ -3439,11 +3582,18 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                         attn_metadata,
                         k_scale=k_scale,
                         dcp_world_size=self.dcp_world_size,
+                        kv_b_proj=kv_b_proj,
+                        token_mapping_offset=token_mapping_offset,
                     )
                 )
             else:
                 context_output, context_lse = self._compute_prefill_context(
-                    q, kv_c_and_k_pe_cache, attn_metadata, k_scale
+                    q,
+                    kv_c_and_k_pe_cache,
+                    attn_metadata,
+                    k_scale,
+                    kv_b_proj,
+                    token_mapping_offset,
                 )
 
             context_output = context_output[..., : self.v_head_dim]

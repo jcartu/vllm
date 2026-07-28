@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import safetensors
 import torch
@@ -24,37 +24,244 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True)
 class MoEEPLoadSpec:
-    """Per-expert-parallel slicing metadata for one FusedMoE LoRA module.
+    """Per-rank loading metadata for one 2D FusedMoE LoRA layout.
 
-    Threaded into the LoRA loader so per-expert weights from EP ranks
-    other than this one can be skipped before they ever hit CPU memory.
+    The expert-parallel fields and ordered local expert IDs allow non-local
+    experts to be skipped and retained factors to be packed in local-slot
+    order. The tensor-parallel fields describe the resident
+    FusedMoEWithLoRA buffers so safetensors factors can be sliced before their
+    payload is materialized.
     """
 
     ep_rank: int
+    ep_size: int
     local_num_experts: int
     global_num_experts: int
+    tp_rank: int = 0
+    tp_size: int = 1
+    fully_sharded: bool = False
+    hidden_size: int | None = None
+    intermediate_size_per_partition: int | None = None
+    local_expert_ids: tuple[int, ...] | None = None
+    _local_expert_id_set: frozenset[int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.local_num_experts <= 0 or self.global_num_experts <= 0:
+            raise ValueError("MoE expert counts must be positive.")
+        if self.ep_size <= 0:
+            raise ValueError(f"ep_size must be positive, got {self.ep_size}.")
+        if not 0 <= self.ep_rank < self.ep_size:
+            raise ValueError(
+                f"ep_rank must be in [0, {self.ep_size}), got {self.ep_rank}."
+            )
+        if self.ep_size == 1 and self.local_num_experts != self.global_num_experts:
+            raise ValueError(
+                "EP-disabled loading requires local_num_experts to equal "
+                f"global_num_experts, got {self.local_num_experts} and "
+                f"{self.global_num_experts}."
+            )
+        if self.tp_size <= 0:
+            raise ValueError(f"tp_size must be positive, got {self.tp_size}.")
+        if not 0 <= self.tp_rank < self.tp_size:
+            raise ValueError(
+                f"tp_rank must be in [0, {self.tp_size}), got {self.tp_rank}."
+            )
+        local_expert_ids = self.local_expert_ids
+        if local_expert_ids is None:
+            if self.ep_size > 1:
+                raise ValueError(
+                    "EP loading requires explicit local_expert_ids in local-slot order."
+                )
+            local_expert_ids = tuple(range(self.global_num_experts))
+        else:
+            local_expert_ids = tuple(int(expert_id) for expert_id in local_expert_ids)
+        if len(local_expert_ids) != self.local_num_experts:
+            raise ValueError(
+                "local_expert_ids must contain exactly local_num_experts "
+                f"entries, got {len(local_expert_ids)} and "
+                f"{self.local_num_experts}."
+            )
+        if len(set(local_expert_ids)) != len(local_expert_ids):
+            raise ValueError("local_expert_ids must not contain duplicates.")
+        if any(
+            expert_id < 0 or expert_id >= self.global_num_experts
+            for expert_id in local_expert_ids
+        ):
+            raise ValueError(
+                "local_expert_ids must be global expert IDs in "
+                f"[0, {self.global_num_experts}), got {local_expert_ids}."
+            )
+        object.__setattr__(self, "local_expert_ids", local_expert_ids)
+        object.__setattr__(self, "_local_expert_id_set", frozenset(local_expert_ids))
+        if (self.hidden_size is None) != (self.intermediate_size_per_partition is None):
+            raise ValueError(
+                "hidden_size and intermediate_size_per_partition must be "
+                "provided together."
+            )
+        if self.tp_size > 1 and self.hidden_size is None:
+            raise ValueError(
+                "TP-aware MoE loading requires hidden_size and "
+                "intermediate_size_per_partition."
+            )
+        if self.hidden_size is not None and self.hidden_size <= 0:
+            raise ValueError(f"hidden_size must be positive, got {self.hidden_size}.")
+        if (
+            self.intermediate_size_per_partition is not None
+            and self.intermediate_size_per_partition <= 0
+        ):
+            raise ValueError(
+                "intermediate_size_per_partition must be positive, got "
+                f"{self.intermediate_size_per_partition}."
+            )
+        if (
+            self.fully_sharded
+            and self.hidden_size is not None
+            and self.hidden_size % self.tp_size != 0
+        ):
+            raise ValueError(
+                f"hidden_size={self.hidden_size} must be divisible by "
+                f"tp_size={self.tp_size} for fully-sharded MoE LoRA."
+            )
+
+    @property
+    def requires_rank_local_materialization(self) -> bool:
+        local_expert_ids = self.local_expert_ids
+        assert local_expert_ids is not None
+        return (
+            self.ep_size > 1
+            or self.tp_size > 1
+            or len(local_expert_ids) != self.global_num_experts
+            or any(
+                expert_id != local_slot
+                for local_slot, expert_id in enumerate(local_expert_ids)
+            )
+        )
 
 
-_EXPERTS_SEPARATOR = ".experts."
+_EXPERT_PROJECTIONS = frozenset(("gate_proj", "up_proj", "down_proj"))
+_LORA_FACTORS = frozenset(("lora_A", "lora_B"))
 
 
-def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
-    """
-    Decide whether a checkpoint key belongs to a non-local expert.
-    """
-    pos = raw_name.find(_EXPERTS_SEPARATOR)
-    if pos < 0:
-        return False
-    idx_start = pos + len(_EXPERTS_SEPARATOR)
-    idx_end = raw_name.find(".", idx_start)
-    if idx_end < 0:
-        return False
-    idx_str = raw_name[idx_start:idx_end]
-    if not idx_str.isdigit():
-        return False
-    expert_idx = int(idx_str)
-    local_start = spec.ep_rank * spec.local_num_experts
-    return not (local_start <= expert_idx < local_start + spec.local_num_experts)
+def _parse_2d_expert_key(
+    raw_name: str, spec: MoEEPLoadSpec
+) -> tuple[int, str, str] | None:
+    """Parse one numeric-expert PEFT key without confusing 3D MoE layouts."""
+    parts = raw_name.split(".")
+    expert_positions = [i for i, part in enumerate(parts) if part == "experts"]
+    if not expert_positions:
+        return None
+    if len(expert_positions) != 1:
+        raise ValueError(
+            f"Ambiguous 2D MoE LoRA key {raw_name!r}: expected exactly one "
+            "'experts' path component."
+        )
+
+    expert_pos = expert_positions[0]
+    if expert_pos + 1 >= len(parts):
+        return None
+    expert_str = parts[expert_pos + 1]
+    if not expert_str.isdigit():
+        # Fused 3D and shared-outer layouts intentionally have no numeric
+        # expert component. A projection after an intervening component,
+        # however, is a malformed numeric-expert key rather than a 3D key.
+        if (
+            expert_pos + 4 < len(parts)
+            and parts[expert_pos + 2] in _EXPERT_PROJECTIONS
+            and parts[expert_pos + 3] in _LORA_FACTORS
+            and parts[expert_pos + 4] == "weight"
+        ):
+            raise ValueError(
+                f"Malformed 2D MoE LoRA key {raw_name!r}: expert index "
+                f"{expert_str!r} is not a non-negative integer."
+            )
+        return None
+
+    if (
+        expert_pos + 5 != len(parts)
+        or parts[expert_pos + 2] not in _EXPERT_PROJECTIONS
+        or parts[expert_pos + 3] not in _LORA_FACTORS
+        or parts[expert_pos + 4] != "weight"
+    ):
+        raise ValueError(
+            f"Malformed 2D MoE LoRA key {raw_name!r}: expected "
+            "'experts.<index>.(gate_proj|up_proj|down_proj)."
+            "lora_(A|B).weight'."
+        )
+
+    expert_idx = int(expert_str)
+    if expert_idx >= spec.global_num_experts:
+        raise ValueError(
+            f"MoE LoRA key {raw_name!r} has expert index {expert_idx}, but "
+            f"the model has {spec.global_num_experts} routed experts."
+        )
+    projection = parts[expert_pos + 2]
+    factor = parts[expert_pos + 3][-1]
+    return expert_idx, projection, factor
+
+
+def _load_tp_sharded_expert_tensor(
+    safetensors_file,
+    raw_name: str,
+    projection: str,
+    factor: str,
+    lora_rank: int,
+    spec: MoEEPLoadSpec,
+) -> torch.Tensor:
+    """Materialize only this TP rank's slice of one 2D expert factor."""
+    tensor_slice = safetensors_file.get_slice(raw_name)
+    shape = tuple(tensor_slice.get_shape())
+    if len(shape) != 2:
+        raise ValueError(
+            f"2D MoE LoRA tensor {raw_name!r} must have two dimensions, "
+            f"got shape {shape}."
+        )
+    if lora_rank <= 0:
+        raise ValueError(f"LoRA rank must be positive, got {lora_rank}.")
+
+    hidden_size = spec.hidden_size
+    intermediate_size = spec.intermediate_size_per_partition
+    if hidden_size is None or intermediate_size is None:
+        raise ValueError(
+            "TP-aware MoE loading requires projection dimensions from the "
+            "resident FusedMoEWithLoRA module."
+        )
+    global_intermediate_size = intermediate_size * spec.tp_size
+
+    shard_dim: int | None
+    if projection in ("gate_proj", "up_proj"):
+        if factor == "A":
+            expected_shape = (lora_rank, hidden_size)
+            shard_dim = 0 if spec.fully_sharded else None
+        else:
+            expected_shape = (global_intermediate_size, lora_rank)
+            shard_dim = 0
+    else:
+        if factor == "A":
+            expected_shape = (lora_rank, global_intermediate_size)
+            shard_dim = 1
+        else:
+            expected_shape = (hidden_size, lora_rank)
+            shard_dim = 0 if spec.fully_sharded else None
+
+    if shard_dim is not None and shape[shard_dim] % spec.tp_size != 0:
+        raise ValueError(
+            f"Cannot TP-shard MoE LoRA tensor {raw_name!r} with shape {shape}: "
+            f"dimension {shard_dim} is not divisible by tp_size={spec.tp_size}."
+        )
+    if shape != expected_shape:
+        raise ValueError(
+            f"MoE LoRA tensor {raw_name!r} has shape {shape}; expected "
+            f"{expected_shape} for {projection} LoRA-{factor}."
+        )
+    if shard_dim is None or spec.tp_size == 1:
+        return safetensors_file.get_tensor(raw_name)
+
+    shard_size = shape[shard_dim] // spec.tp_size
+    shard_start = spec.tp_rank * shard_size
+    shard_end = shard_start + shard_size
+    if shard_dim == 0:
+        return tensor_slice[shard_start:shard_end, :]
+    return tensor_slice[:, shard_start:shard_end]
 
 
 class LoRAModel:
@@ -193,11 +400,10 @@ class LoRAModel:
             skip_prefixes: List of module name prefixes to skip during loading.
                 Models can define this to skip modules not used in inference
                 (e.g., MTP layers). Format: ["mtp."]
-            moe_ep_spec: When 2D FusedMoE LoRA modules are present with
-                expert parallelism enabled, the (ep_rank, local, global)
-                slicing metadata shared across all MoE layers. Non-local
-                expert weights are skipped at read time instead of being
-                loaded and discarded later.
+            moe_ep_spec: Per-rank 2D FusedMoE loading metadata sourced from
+                the resident wrapper. Non-local EP experts are skipped, and
+                safetensors projection factors are materialized directly as
+                their rank-owned TP slices.
 
         Returns:
             Loaded LoRA Model.
@@ -242,6 +448,14 @@ class LoRAModel:
                 )
 
         if tensorizer_config_dict:
+            if (
+                moe_ep_spec is not None
+                and moe_ep_spec.requires_rank_local_materialization
+            ):
+                raise ValueError(
+                    "Rank-local TP/EP MoE LoRA materialization requires "
+                    "adapter_model.safetensors; tensorizer adapters are unsupported."
+                )
             from tensorizer import TensorDeserializer
 
             tensorizer_config = TensorizerConfig(**tensorizer_config_dict)
@@ -270,10 +484,22 @@ class LoRAModel:
                 # Load tensors if there are only expected modules.
                 check_unexpected_modules(f)
                 for module in f.keys():  # noqa
-                    if moe_ep_spec is not None and _is_remote_expert_key(
-                        module, moe_ep_spec
-                    ):
-                        continue
+                    if moe_ep_spec is not None:
+                        expert_key = _parse_2d_expert_key(module, moe_ep_spec)
+                        if expert_key is not None:
+                            expert_idx, projection, factor = expert_key
+                            if expert_idx not in moe_ep_spec._local_expert_id_set:
+                                continue
+                            if moe_ep_spec.tp_size > 1:
+                                tensors[module] = _load_tp_sharded_expert_tensor(
+                                    f,
+                                    module,
+                                    projection,
+                                    factor,
+                                    peft_helper.r,
+                                    moe_ep_spec,
+                                )
+                                continue
                     tensors[module] = f.get_tensor(module)
         elif os.path.isfile(lora_bin_file_path) or os.path.isfile(lora_pt_file_path):
             lora_file_path = (
@@ -281,17 +507,16 @@ class LoRAModel:
                 if os.path.isfile(lora_bin_file_path)
                 else lora_pt_file_path
             )
+            if (
+                moe_ep_spec is not None
+                and moe_ep_spec.requires_rank_local_materialization
+            ):
+                raise ValueError(
+                    "Rank-local TP/EP MoE LoRA materialization requires "
+                    "adapter_model.safetensors; .bin/.pt adapters are unsupported."
+                )
             tensors = torch.load(lora_file_path, map_location=device, weights_only=True)
             check_unexpected_modules(tensors)
-            if moe_ep_spec is not None:
-                # `.bin`/`.pt` adapters can't be lazy-loaded, but pruning
-                # the dict here still frees the non-local expert tensors
-                # before the dtype cast / pin_memory work that follows.
-                tensors = {
-                    k: v
-                    for k, v in tensors.items()
-                    if not _is_remote_expert_key(k, moe_ep_spec)
-                }
         else:
             raise ValueError(f"{lora_dir} doesn't contain tensors")
 

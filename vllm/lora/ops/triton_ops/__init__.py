@@ -17,6 +17,12 @@ from vllm.lora.ops.triton_ops.lora_expand_op import lora_expand
 from vllm.lora.ops.triton_ops.lora_kernel_metadata import LoRAKernelMeta
 from vllm.lora.ops.triton_ops.lora_shrink_fp8_op import lora_shrink_fp8
 from vllm.lora.ops.triton_ops.lora_shrink_op import lora_shrink
+from vllm.lora.ops.triton_ops.mla_kv_b_lora import (
+    mla_kv_b_lora_context_projection,
+    mla_kv_b_lora_projection,
+    mla_kv_b_lora_query,
+    mla_kv_b_lora_value,
+)
 
 __all__ = [
     "lora_expand",
@@ -30,4 +36,8 @@ __all__ = [
     "fused_moe_lora_fp8",
     "fused_moe_lora_shrink_fp8",
     "fused_moe_lora_expand_fp8",
+    "mla_kv_b_lora_context_projection",
+    "mla_kv_b_lora_projection",
+    "mla_kv_b_lora_query",
+    "mla_kv_b_lora_value",
 ]

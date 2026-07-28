@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -238,6 +239,157 @@ def test_dedup_shared_module_across_paths(default_vllm_config, dist_init, dummy_
     # canonical entry already populated the weights.
     assert "moe.gate" in manager.modules
     assert "moe.runner.gate" not in manager.modules
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="The absorbed MLA projection correction requires CUDA.",
+)
+def test_mla_manager_uses_registered_projection_not_stale_impl_alias(
+    default_vllm_config,
+    dist_init,
+    dummy_model,
+):
+    from vllm.model_executor.layers.attention.mla_attention import (
+        _flatten_mla_dcp_kv_c,
+        _project_mla_kv_b,
+    )
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    device = torch.device(DEVICES[0])
+    rank = 16
+    latent_dim = 16
+    num_heads = 2
+    qk_nope_head_dim = 6
+    v_head_dim = 6
+    output_dim = num_heads * (qk_nope_head_dim + v_head_dim)
+
+    base_projection = ColumnParallelLinear(
+        latent_dim,
+        output_dim,
+        bias=False,
+        gather_output=False,
+        params_dtype=torch.bfloat16,
+        prefix="attention.kv_b_proj",
+    ).to(device)
+    with torch.no_grad():
+        base_projection.weight.copy_(
+            (
+                torch.arange(
+                    output_dim * latent_dim,
+                    device=device,
+                    dtype=torch.float32,
+                ).view(output_dim, latent_dim)
+                % 13
+                - 6
+            ).to(torch.bfloat16)
+            / 64
+        )
+
+    attention = nn.Module()
+    attention.kv_b_proj = base_projection
+    attention.impl = SimpleNamespace(kv_b_proj=base_projection)
+    dummy_model.add_module("attention", attention)
+
+    manager = LoRAModelManager(
+        dummy_model,
+        1,
+        8,
+        1,
+        LoRAConfig(
+            max_lora_rank=rank,
+            max_cpu_loras=1,
+            max_loras=1,
+            lora_dtype=torch.bfloat16,
+        ),
+        device,
+        default_vllm_config,
+    )
+    wrapped_projection = manager.model.attention.kv_b_proj
+    assert isinstance(wrapped_projection, ColumnParallelLinearWithLoRA)
+    assert manager.model.attention.impl.kv_b_proj is base_projection
+
+    lora_a = (
+        torch.arange(
+            rank * latent_dim,
+            device=device,
+            dtype=torch.float32,
+        ).view(rank, latent_dim)
+        % 17
+        - 8
+    ).to(torch.bfloat16) / 128
+    lora_b = (
+        torch.arange(
+            output_dim * rank,
+            device=device,
+            dtype=torch.float32,
+        ).view(output_dim, rank)
+        % 19
+        - 9
+    ).to(torch.bfloat16) / 128
+    manager.add_adapter(
+        LoRAModel(
+            7,
+            rank,
+            {
+                "attention.kv_b_proj": LoRALayerWeights(
+                    "attention.kv_b_proj",
+                    rank,
+                    rank,
+                    lora_a,
+                    lora_b,
+                )
+            },
+        )
+    )
+    manager.activate_adapter(7)
+    manager.set_adapter_mapping(
+        LoRAMapping(index_mapping=(7, 7, 7), prompt_mapping=(7,))
+    )
+
+    x = (
+        torch.arange(3 * latent_dim, device=device, dtype=torch.float32).view(
+            3, latent_dim
+        )
+        % 11
+        - 5
+    ).to(torch.bfloat16) / 32
+    stale_base = base_projection(x)[0]
+    actual = _project_mla_kv_b(
+        wrapped_projection,
+        x,
+        qk_nope_head_dim,
+        v_head_dim,
+        token_mapping_offset=0,
+    )
+    expected = (
+        stale_base.float() + x.float().matmul(lora_a.float().T).matmul(lora_b.float().T)
+    ).bfloat16()
+
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.02)
+    assert not torch.equal(actual, stale_base)
+    manager.set_adapter_mapping(
+        LoRAMapping(index_mapping=(7, 0, 7), prompt_mapping=(7, 0, 7))
+    )
+    dcp_context = _flatten_mla_dcp_kv_c(x.unsqueeze(1))
+    token_to_seq = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    prefill_query_start_loc = torch.tensor(
+        [0, 1, 2, 3], dtype=torch.int32, device=device
+    )
+    context_actual = _project_mla_kv_b(
+        wrapped_projection,
+        dcp_context,
+        qk_nope_head_dim,
+        v_head_dim,
+        token_mapping_offset=0,
+        token_to_seq=token_to_seq,
+        prefill_query_start_loc=prefill_query_start_loc,
+    )
+    correction = x.float().matmul(lora_a.float().T).matmul(lora_b.float().T)
+    correction[1].zero_()
+    context_expected = (stale_base.float() + correction).bfloat16()
+    torch.testing.assert_close(context_actual, context_expected, rtol=0.01, atol=0.02)
+    torch.testing.assert_close(context_actual[1], stale_base[1], rtol=0, atol=0)
 
 
 def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):

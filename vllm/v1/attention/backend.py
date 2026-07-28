@@ -1268,6 +1268,8 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: T,
         k_scale: torch.Tensor,
+        kv_b_proj: torch.nn.Module,
+        token_mapping_offset: int,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:

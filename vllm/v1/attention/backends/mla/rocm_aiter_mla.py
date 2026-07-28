@@ -18,6 +18,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     QueryLenSupport,
+    _project_mla_kv_b,
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import (
@@ -850,6 +851,8 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
+        kv_b_proj: torch.nn.Module,
+        token_mapping_offset: int,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:
@@ -876,6 +879,8 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 kv_c_and_k_pe_cache,
                 attn_metadata,
                 k_scale,
+                kv_b_proj,
+                token_mapping_offset,
                 output,
                 output_scale,
             )
@@ -892,6 +897,8 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 kv_c_and_k_pe_cache,
                 attn_metadata,
                 k_scale,
+                kv_b_proj,
+                token_mapping_offset,
                 output,
                 output_scale,
             )
@@ -900,9 +907,13 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             "fused FP8 output not supported by the AITER FP8 MLA prefill path"
         )
 
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
+        kv_nope = _project_mla_kv_b(
+            kv_b_proj,
+            kv_c_normed,
+            self.qk_nope_head_dim,
+            self.v_head_dim,
+            token_mapping_offset=token_mapping_offset,
+        ).view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         k = self._concat_k_nope_k_pe(k_nope, k_pe)
 

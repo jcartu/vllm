@@ -22,6 +22,10 @@ if HAS_TRITON:
         fused_moe_lora,
         lora_expand,
         lora_shrink,
+        mla_kv_b_lora_context_projection,
+        mla_kv_b_lora_projection,
+        mla_kv_b_lora_query,
+        mla_kv_b_lora_value,
     )
 
 from vllm import _custom_ops as ops
@@ -83,9 +87,15 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
 
-        # Prepare cuda kernel metadata tensors
-        self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
-        self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+        # Mapping tuples are already host-resident. Preserve their no-LoRA
+        # decisions rather than synchronizing the copied CUDA tensors.
+        self.token_mapping_meta.prepare_tensors(
+            self.token_lora_indices, no_lora=self.no_lora
+        )
+        prompt_no_lora = not any(lora_id > 0 for lora_id in mapping.prompt_mapping)
+        self.prompt_mapping_meta.prepare_tensors(
+            self.sampler_indices, no_lora=prompt_no_lora
+        )
 
     def add_shrink(
         self,
@@ -261,6 +271,106 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             output_slices,
             add_inputs=add_inputs,
             **kwargs,
+        )
+
+    def add_mla_kv_b_lora_projection(
+        self,
+        kv_c_normed: torch.Tensor,
+        output: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        token_mapping_offset: int,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        if not HAS_TRITON:
+            raise NotImplementedError("Absorbed MLA kv_b LoRA requires Triton.")
+        mla_kv_b_lora_projection(
+            kv_c_normed,
+            output,
+            lora_a,
+            lora_b,
+            self._token_lora_indices,
+            adapter_enabled,
+            token_mapping_offset,
+            qk_nope_head_dim,
+            v_head_dim,
+        )
+
+    def add_mla_kv_b_lora_context_projection(
+        self,
+        kv_c_normed: torch.Tensor,
+        output: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        token_to_seq: torch.Tensor,
+        prefill_query_start_loc: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        token_mapping_offset: int,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        if not HAS_TRITON:
+            raise NotImplementedError("Absorbed MLA kv_b LoRA requires Triton.")
+        mla_kv_b_lora_context_projection(
+            kv_c_normed,
+            output,
+            lora_a,
+            lora_b,
+            self._token_lora_indices,
+            token_to_seq,
+            prefill_query_start_loc,
+            adapter_enabled,
+            token_mapping_offset,
+            qk_nope_head_dim,
+            v_head_dim,
+        )
+
+    def add_mla_kv_b_lora_query(
+        self,
+        q_nope: torch.Tensor,
+        output: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        if not HAS_TRITON:
+            raise NotImplementedError("Absorbed MLA kv_b LoRA requires Triton.")
+        mla_kv_b_lora_query(
+            q_nope,
+            output,
+            lora_a,
+            lora_b,
+            self._token_lora_indices,
+            adapter_enabled,
+            qk_nope_head_dim,
+            v_head_dim,
+        )
+
+    def add_mla_kv_b_lora_value(
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        if not HAS_TRITON:
+            raise NotImplementedError("Absorbed MLA kv_b LoRA requires Triton.")
+        mla_kv_b_lora_value(
+            attn_output,
+            output,
+            lora_a,
+            lora_b,
+            self._token_lora_indices,
+            adapter_enabled,
+            qk_nope_head_dim,
+            v_head_dim,
         )
 
     def add_lora_logits(
@@ -652,6 +762,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         tp_rank: int,
         use_tuned_config: bool,
         add_inputs: bool = True,
+        mul_routed_weight: bool = True,
     ) -> None:
         import functools
 
@@ -730,7 +841,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             shrink_config,
             expand_config,
             adapter_enabled,
-            True,  # mul_routed_weight
+            mul_routed_weight=mul_routed_weight,
             fully_sharded=fully_sharded,
             offset=offset,
             token_lora_mapping=token_lora_mapping,

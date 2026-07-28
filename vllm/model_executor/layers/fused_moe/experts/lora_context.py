@@ -11,12 +11,11 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 @dataclass
 class MoELoRAContext:
     """
-    Carries all LoRA state for one MoE forward pass.
+    Carries LoRA state for MoE execution.
 
-    Built by FusedMoEWithLoRA.forward() and propagated explicitly through the
-    modular kernel path (FusedMoEKernel -> FusedMoEExpertsModular.apply) so
-    that TritonExperts.apply() can compute the LoRA contribution inline,
-    replacing the decorator-based monkey-patch approach.
+    FusedMoEWithLoRA installs a fresh context from ``set_mapping``. The context
+    keeps stable weight and kernel metadata references; per-batch host mapping
+    decisions are read dynamically from ``punica_wrapper``.
     """
 
     # LoRA weight tensors (same shapes as FusedMoEWithLoRA attributes)
@@ -71,3 +70,8 @@ class MoELoRAContext:
     # instead of raw quantized values that are missing the activation scale.
     # Set per forward pass; None until the modular kernel writes it.
     original_hidden_states: torch.Tensor | None = None
+
+    @property
+    def no_lora(self) -> bool:
+        """Read the current host mapping without synchronizing CUDA metadata."""
+        return self.punica_wrapper.no_lora

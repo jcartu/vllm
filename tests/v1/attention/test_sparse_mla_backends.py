@@ -1907,6 +1907,8 @@ def test_sparse_backend_prefill_correctness(
             kv_c_and_k_pe_cache=kv_cache,
             attn_metadata=metadata,
             k_scale=torch.tensor(1.0, device=device),
+            kv_b_proj=mock_kv_b_proj,
+            token_mapping_offset=0,
             output=out_buffer,
         )
 

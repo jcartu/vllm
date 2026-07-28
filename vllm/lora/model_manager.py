@@ -141,13 +141,10 @@ class LoRAModelManager:
             enable_moe_shared_loras=self._enable_moe_shared_loras,
         )
         self._is_non_gated_moe = is_moe and self.model.is_non_gated_moe
-        self._use_ep = bool(
-            vllm_config and vllm_config.parallel_config.enable_expert_parallel
-        )
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
         self._create_lora_modules()
 
-        self.moe_ep_load_spec: MoEEPLoadSpec | None = self._build_moe_ep_load_spec()
+        self.moe_load_spec: MoEEPLoadSpec | None = self._build_moe_load_spec()
 
         self.model.lora_manager = self
 
@@ -539,6 +536,15 @@ class LoRAModelManager:
             padded.append(None)
         return padded
 
+    @staticmethod
+    def _get_dummy_lora_geometry(
+        module: BaseLayerWithLoRA,
+    ) -> tuple[int, int, int] | None:
+        geometry_getter = getattr(module, "get_dummy_lora_geometry", None)
+        if not callable(geometry_getter):
+            return None
+        return geometry_getter()
+
     def create_dummy_lora(
         self,
         lora_id: int,
@@ -546,6 +552,7 @@ class LoRAModelManager:
         embedding_modules: dict[str, str] | None = None,
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
+        rank = self.get_dummy_lora_warmup_rank(rank)
         model = LoRAModel(lora_id, rank, {})
         for module_name, module in self.model.named_modules():
             if (
@@ -595,6 +602,9 @@ class LoRAModelManager:
                         module.w2_lora_a_stacked[0].dtype,
                         "cpu",
                     )
+                    # LoRAModel.clone shares layer-weight objects, so this
+                    # marker survives cached profile-model cloning.
+                    lora._is_local_moe_profile = True
                     model.loras[module_name] = lora
                     # w13
                     lora = LoRALayerWeights.create_dummy_lora_weights(
@@ -606,13 +616,21 @@ class LoRAModelManager:
                         module.w13_lora_a_stacked[0].dtype,
                         "cpu",
                     )
+                    lora._is_local_moe_profile = True
                     model.loras[module_name + ".base_layer"] = lora
                 else:
+                    geometry = self._get_dummy_lora_geometry(module)
+                    if geometry is None:
+                        dummy_rank = rank
+                        input_dim = module.lora_a_stacked[0].shape[-1]
+                        output_dim = module.lora_b_stacked[0].shape[-2]
+                    else:
+                        dummy_rank, input_dim, output_dim = geometry
                     lora = LoRALayerWeights.create_dummy_lora_weights(
                         module_name,
-                        module.lora_a_stacked[0].shape[-1],
-                        module.lora_b_stacked[0].shape[-2],
-                        rank,
+                        input_dim,
+                        output_dim,
+                        dummy_rank,
                         module.lora_a_stacked[0].dtype,
                         "cpu",
                     )
@@ -654,14 +672,30 @@ class LoRAModelManager:
         return model
 
     def get_dummy_lora_warmup_rank(self, default_rank: int) -> int:
-        """Return a dummy LoRA rank compatible with wrapped modules.
+        """Return a dummy LoRA rank compatible with every wrapped module."""
+        exact_rank: int | None = None
+        for module_name, module in self.modules.items():
+            geometry = self._get_dummy_lora_geometry(module)
+            if geometry is None:
+                continue
+            module_rank = geometry[0]
+            if exact_rank is None:
+                exact_rank = module_rank
+            elif module_rank != exact_rank:
+                raise ValueError(
+                    "Wrapped modules require incompatible exact dummy LoRA "
+                    f"ranks: {exact_rank} and {module_rank} at {module_name!r}."
+                )
 
-        Dummy LoRAs keep warmup memory low by using a small rank. Fully
-        sharded MoE wrappers additionally require the dummy rank to be divisible
-        by tensor parallel size because they shard W13 along the rank axis.
-        """
+        warmup_rank = default_rank if exact_rank is None else exact_rank
+        if warmup_rank > self.lora_config.max_lora_rank:
+            raise ValueError(
+                "Required dummy LoRA warmup rank exceeds max_lora_rank: "
+                f"required={warmup_rank}, "
+                f"max_lora_rank={self.lora_config.max_lora_rank}."
+            )
         if not self.lora_config.fully_sharded_loras:
-            return default_rank
+            return warmup_rank
 
         required_multiple = 1
         for module in self.modules.values():
@@ -669,11 +703,18 @@ class LoRAModelManager:
                 continue
             required_multiple = math.lcm(required_multiple, module.tp_size)
 
-        if required_multiple == 1 or default_rank % required_multiple == 0:
-            return default_rank
+        if required_multiple == 1 or warmup_rank % required_multiple == 0:
+            return warmup_rank
+        if exact_rank is not None:
+            raise ValueError(
+                "Exact dummy LoRA warmup rank is incompatible with "
+                "fully-sharded MoE modules: "
+                f"required_rank={exact_rank}, "
+                f"required_multiple={required_multiple}."
+            )
 
         adjusted_rank = (
-            (default_rank + required_multiple - 1) // required_multiple
+            (warmup_rank + required_multiple - 1) // required_multiple
         ) * required_multiple
         if adjusted_rank > self.lora_config.max_lora_rank:
             raise ValueError(
@@ -859,50 +900,142 @@ class LoRAModelManager:
             assert gate_up_proj_lora is not None
             assert down_proj_lora is not None
             if self._is_3d_moe_model:
-                local_num_experts = module.w13_lora_a_stacked[0].shape[1]
-                # The checkpoint holds weights for all global experts, but
-                # each EP rank owns only local_num_experts. Reshape against
-                # the adapter's actual expert count, then slice this rank's
-                # owned expert range before it gets copied into the local
-                # stacked buffer. For non-EP (local == global) this is a
-                # no-op slice.
+                local_num_experts = module.local_num_experts
                 global_num_experts = module.global_num_experts
-                ep_rank = module.ep_rank
-                expert_start = ep_rank * local_num_experts
-                expert_end = expert_start + local_num_experts
+                adapter_rank = lora_model.rank
+                if adapter_rank <= 0:
+                    raise ValueError(
+                        f"3D MoE LoRA rank must be positive, got {adapter_rank}."
+                    )
 
-                # (num_experts,rank,input_size)
-                gate_up_proj_lora.lora_a = gate_up_proj_lora.lora_a.reshape(
-                    global_num_experts, -1, gate_up_proj_lora.lora_a.shape[-1]
-                )[expert_start:expert_end].contiguous()
-                down_proj_lora.lora_a = down_proj_lora.lora_a.reshape(
-                    global_num_experts, -1, down_proj_lora.lora_a.shape[-1]
-                )[expert_start:expert_end].contiguous()
+                resident_local_num_experts = module.w13_lora_a_stacked[0].shape[1]
+                if resident_local_num_experts != local_num_experts:
+                    raise ValueError(
+                        "The resident 3D MoE LoRA buffer must contain one slot "
+                        "per local expert, got "
+                        f"{resident_local_num_experts} slots for "
+                        f"{local_num_experts} local experts."
+                    )
 
-                # (output_size,rank,num_experts)
-                gate_up_proj_lora.lora_b = gate_up_proj_lora.lora_b.reshape(
-                    gate_up_proj_lora.lora_b.shape[0], -1, global_num_experts
-                )[..., expert_start:expert_end]
-                down_proj_lora.lora_b = down_proj_lora.lora_b.reshape(
-                    down_proj_lora.lora_b.shape[0], -1, global_num_experts
-                )[..., expert_start:expert_end]
+                local_expert_ids = self._local_expert_ids_for_module(module)
+                global_fused_rank = global_num_experts * adapter_rank
+                local_fused_rank = local_num_experts * adapter_rank
 
-                # (num_experts,output_size,rank)
-                gate_up_proj_lora.lora_b = gate_up_proj_lora.lora_b.permute(
-                    2, 0, 1
-                ).contiguous()
-                down_proj_lora.lora_b = down_proj_lora.lora_b.permute(
-                    2, 0, 1
-                ).contiguous()
+                def _source_is_global(
+                    weights: LoRALayerWeights, projection_name: str
+                ) -> bool:
+                    lora_a = weights.lora_a
+                    lora_b = weights.lora_b
+                    if (
+                        not torch.is_tensor(lora_a)
+                        or not torch.is_tensor(lora_b)
+                        or lora_a.ndim != 2
+                        or lora_b.ndim != 2
+                    ):
+                        raise ValueError(
+                            f"{projection_name} 3D MoE LoRA factors must both "
+                            "be two-dimensional tensors."
+                        )
 
-                module_lora.lora_a = [
-                    gate_up_proj_lora.lora_a,
-                    down_proj_lora.lora_a,
-                ]
-                module_lora.lora_b = [
-                    gate_up_proj_lora.lora_b,
-                    down_proj_lora.lora_b,
-                ]
+                    a_fused_rank = lora_a.shape[0]
+                    b_fused_rank = lora_b.shape[1]
+                    if a_fused_rank != b_fused_rank:
+                        raise ValueError(
+                            f"{projection_name} 3D MoE LoRA-A rows and LoRA-B "
+                            "columns must encode the same source expert "
+                            f"cardinality, got {a_fused_rank} and "
+                            f"{b_fused_rank}."
+                        )
+
+                    if getattr(weights, "_is_local_moe_profile", False):
+                        if (
+                            weights.rank != local_fused_rank
+                            or a_fused_rank != local_fused_rank
+                        ):
+                            raise ValueError(
+                                f"{projection_name} already-local 3D MoE LoRA "
+                                "profile must declare and contain fused local "
+                                f"rank {local_fused_rank}; got declared rank "
+                                f"{weights.rank} and extent {a_fused_rank}."
+                            )
+                        return False
+
+                    if weights.rank != adapter_rank:
+                        raise ValueError(
+                            f"{projection_name} global 3D MoE LoRA rank "
+                            f"metadata must equal adapter rank {adapter_rank}; "
+                            f"got {weights.rank}."
+                        )
+                    if a_fused_rank != global_fused_rank:
+                        if (
+                            local_num_experts == 1
+                            and global_num_experts != local_num_experts
+                            and a_fused_rank == local_fused_rank
+                        ):
+                            raise ValueError(
+                                f"{projection_name} 3D MoE LoRA geometry is "
+                                "ambiguous between a truncated global "
+                                "checkpoint and an unmarked already-local "
+                                "single-expert profile tensor."
+                            )
+                        raise ValueError(
+                            f"{projection_name} 3D MoE LoRA declares "
+                            f"per-expert rank {adapter_rank}, so it must "
+                            f"contain all {global_num_experts} global experts "
+                            f"with fused rank extent {global_fused_rank}; got "
+                            f"{a_fused_rank}."
+                        )
+                    return True
+
+                gate_up_is_global = _source_is_global(
+                    gate_up_proj_lora, "gate/up projection"
+                )
+                down_is_global = _source_is_global(down_proj_lora, "down projection")
+                if gate_up_is_global != down_is_global:
+                    raise ValueError(
+                        "gate/up and down projection 3D MoE LoRA factors must "
+                        "use the same source expert cardinality."
+                    )
+
+                def _reshape_and_select(
+                    weights: LoRALayerWeights, source_is_global: bool
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    lora_a = weights.lora_a
+                    lora_b = weights.lora_b
+                    assert torch.is_tensor(lora_a)
+                    assert torch.is_tensor(lora_b)
+                    source_num_experts = (
+                        global_num_experts if source_is_global else local_num_experts
+                    )
+                    lora_a = lora_a.reshape(
+                        source_num_experts, adapter_rank, lora_a.shape[1]
+                    )
+                    lora_b = lora_b.reshape(
+                        lora_b.shape[0], adapter_rank, source_num_experts
+                    )
+                    if source_is_global:
+                        a_expert_indices = torch.tensor(
+                            local_expert_ids,
+                            dtype=torch.long,
+                            device=lora_a.device,
+                        )
+                        b_expert_indices = a_expert_indices.to(lora_b.device)
+                        lora_a = lora_a.index_select(0, a_expert_indices)
+                        lora_b = lora_b.index_select(2, b_expert_indices)
+                    return (
+                        lora_a.contiguous(),
+                        lora_b.permute(2, 0, 1).contiguous(),
+                    )
+
+                gate_up_a, gate_up_b = _reshape_and_select(
+                    gate_up_proj_lora, gate_up_is_global
+                )
+                down_a, down_b = _reshape_and_select(down_proj_lora, down_is_global)
+
+                gate_up_proj_lora.lora_a = gate_up_a
+                gate_up_proj_lora.lora_b = gate_up_b
+                module_lora.lora_a = [gate_up_a, down_a]
+                module_lora.lora_b = [gate_up_b, down_b]
             else:
                 # Some 3D MoE models haven't added the `is_3d_moe_weight`
                 # attribute yet, so fallback here
@@ -934,6 +1067,120 @@ class LoRAModelManager:
 
                 module_lora.lora_a = lora_a
                 module_lora.lora_b = lora_b
+
+    @staticmethod
+    def _ordered_local_expert_ids(
+        module: FusedMoEWithLoRA,
+    ) -> tuple[int, ...]:
+        runner = module.runner
+        local_to_global = runner.expert_local_to_global
+        if local_to_global is not None:
+            if (
+                not torch.is_tensor(local_to_global)
+                or local_to_global.ndim != 1
+                or local_to_global.dtype == torch.bool
+                or torch.is_floating_point(local_to_global)
+                or torch.is_complex(local_to_global)
+            ):
+                raise ValueError(
+                    "MoERunner.expert_local_to_global must be a 1D integer tensor."
+                )
+            expert_ids = tuple(int(expert_id) for expert_id in local_to_global.tolist())
+            if len(expert_ids) != module.local_num_experts:
+                raise ValueError(
+                    "MoERunner.expert_local_to_global must contain one global ID "
+                    f"per local slot, got {len(expert_ids)} IDs for "
+                    f"{module.local_num_experts} slots."
+                )
+            if len(set(expert_ids)) != len(expert_ids) or any(
+                expert_id < 0 or expert_id >= module.global_num_experts
+                for expert_id in expert_ids
+            ):
+                raise ValueError(
+                    "MoERunner.expert_local_to_global contains invalid global "
+                    f"expert IDs: {expert_ids}."
+                )
+            return expert_ids
+
+        expert_map = runner.expert_map
+        if expert_map is None:
+            if module.use_ep:
+                raise ValueError(
+                    "MoE expert-parallel LoRA loading requires "
+                    "MoERunner.expert_local_to_global or MoERunner.expert_map "
+                    "to prove local expert placement."
+                )
+            if module.local_num_experts != module.global_num_experts:
+                raise ValueError(
+                    "EP-disabled MoE loading requires every global expert to "
+                    "have one identity-ordered local slot."
+                )
+            return tuple(range(module.global_num_experts))
+
+        if (
+            not torch.is_tensor(expert_map)
+            or expert_map.ndim != 1
+            or expert_map.dtype == torch.bool
+            or torch.is_floating_point(expert_map)
+            or torch.is_complex(expert_map)
+        ):
+            raise ValueError("MoERunner.expert_map must be a 1D integer tensor.")
+        if expert_map.numel() != module.global_num_experts:
+            raise ValueError(
+                "MoERunner.expert_map must contain one entry per global expert, "
+                f"got {expert_map.numel()} entries for "
+                f"{module.global_num_experts} experts."
+            )
+
+        local_expert_ids = [-1] * module.local_num_experts
+        for global_expert_id, local_slot in enumerate(expert_map.tolist()):
+            local_slot = int(local_slot)
+            if local_slot < -1 or local_slot >= module.local_num_experts:
+                raise ValueError(
+                    "MoERunner.expert_map entries must be -1 or local slot IDs "
+                    f"in [0, {module.local_num_experts}), got local slot "
+                    f"{local_slot} for global expert {global_expert_id}."
+                )
+            if local_slot == -1:
+                continue
+            previous_global_id = local_expert_ids[local_slot]
+            if previous_global_id != -1:
+                raise ValueError(
+                    "MoERunner.expert_map maps multiple global experts "
+                    f"({previous_global_id} and {global_expert_id}) to local "
+                    f"slot {local_slot}."
+                )
+            local_expert_ids[local_slot] = global_expert_id
+
+        missing_slots = [
+            local_slot
+            for local_slot, global_expert_id in enumerate(local_expert_ids)
+            if global_expert_id == -1
+        ]
+        if missing_slots:
+            raise ValueError(
+                "MoERunner.expert_map does not assign every local expert slot "
+                f"exactly once; missing slots: {missing_slots}."
+            )
+        return tuple(local_expert_ids)
+
+    def _local_expert_ids_for_module(self, module: FusedMoEWithLoRA) -> tuple[int, ...]:
+        load_spec = getattr(self, "moe_load_spec", None)
+        if load_spec is None:
+            return self._ordered_local_expert_ids(module)
+        if (
+            load_spec.ep_rank != module.ep_rank
+            or load_spec.ep_size != module.moe_config.moe_parallel_config.ep_size
+            or load_spec.local_num_experts != module.local_num_experts
+            or load_spec.global_num_experts != module.global_num_experts
+        ):
+            raise ValueError(
+                "The cached MoE load specification does not match the "
+                "resident FusedMoEWithLoRA module."
+            )
+        local_expert_ids = load_spec.local_expert_ids
+        assert local_expert_ids is not None
+        return local_expert_ids
 
     def _convert_3d_to_2d_moe_lora(
         self,
@@ -970,31 +1217,43 @@ class LoRAModelManager:
             # untouched so set_lora can raise a clear error if needed.
             return
 
-        local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        local_expert_ids = self._local_expert_ids_for_module(module)
+        expert_indices = torch.tensor(
+            local_expert_ids,
+            dtype=torch.long,
+            device=gate_up_proj_lora.lora_a.device,
+        )
 
-        # Reshape and EP-slice into per-expert 3D tensors. This mirrors
-        # `_stack_moe_lora_weights`; for non-EP runs the slice is a no-op.
-        gate_up_a = gate_up_proj_lora.lora_a.reshape(
-            global_num_experts, -1, gate_up_proj_lora.lora_a.shape[-1]
-        )[expert_start:expert_end].contiguous()
+        # Reshape and gather in resident local-slot order. For non-EP runs
+        # local_expert_ids is the natural global order, making this a no-op.
+        gate_up_a = (
+            gate_up_proj_lora.lora_a.reshape(
+                global_num_experts, -1, gate_up_proj_lora.lora_a.shape[-1]
+            )
+            .index_select(0, expert_indices)
+            .contiguous()
+        )
         gate_up_b = (
             gate_up_proj_lora.lora_b.reshape(
                 gate_up_proj_lora.lora_b.shape[0], -1, global_num_experts
-            )[..., expert_start:expert_end]
+            )
+            .index_select(2, expert_indices)
             .permute(2, 0, 1)
             .contiguous()
         )
-        down_a = down_proj_lora.lora_a.reshape(
-            global_num_experts, -1, down_proj_lora.lora_a.shape[-1]
-        )[expert_start:expert_end].contiguous()
+        down_a = (
+            down_proj_lora.lora_a.reshape(
+                global_num_experts, -1, down_proj_lora.lora_a.shape[-1]
+            )
+            .index_select(0, expert_indices)
+            .contiguous()
+        )
         down_b = (
             down_proj_lora.lora_b.reshape(
                 down_proj_lora.lora_b.shape[0], -1, global_num_experts
-            )[..., expert_start:expert_end]
+            )
+            .index_select(2, expert_indices)
             .permute(2, 0, 1)
             .contiguous()
         )
@@ -1034,11 +1293,7 @@ class LoRAModelManager:
         module: FusedMoEWithLoRA,
         module_name: str,
     ) -> None:
-        """Slice cached LoRA tensors down to this rank's local experts.
-
-        Shared factors have expert dimension one and remain available on every
-        rank. Per-expert factors are narrowed to the local expert block.
-        """
+        """Gather cached per-expert factors in resident local-slot order."""
         if not module.use_ep:
             return
         module_lora = self._get_lora_layer_weights(lora_model, module_name)
@@ -1047,14 +1302,20 @@ class LoRAModelManager:
 
         local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        local_expert_ids = self._local_expert_ids_for_module(module)
 
-        def _slice_local(t: torch.Tensor | None) -> torch.Tensor | None:
-            if t is not None and t.shape[0] == global_num_experts:
-                return t[expert_start:expert_end].contiguous()
-            return t
+        def _slice_local(tensor: torch.Tensor | None) -> torch.Tensor | None:
+            if tensor is None or tensor.shape[0] in (1, local_num_experts):
+                return tensor
+            if tensor.shape[0] != global_num_experts:
+                raise ValueError(
+                    "MoE LoRA expert dimension must be shared, already local, "
+                    f"or global ({global_num_experts}), got {tensor.shape[0]}."
+                )
+            expert_indices = torch.tensor(
+                local_expert_ids, dtype=torch.long, device=tensor.device
+            )
+            return tensor.index_select(0, expert_indices).contiguous()
 
         module_lora.lora_a = [_slice_local(a) for a in module_lora.lora_a]
         module_lora.lora_b = [_slice_local(b) for b in module_lora.lora_b]
@@ -1062,21 +1323,7 @@ class LoRAModelManager:
     def _restrict_to_local_experts(
         self, module_name: str, new_module_names: list[str]
     ) -> list[str]:
-        """Narrow a flat expert-major sub-module list to this rank's experts.
-
-        ``new_module_names`` is produced by
-        ``fused_moe_make_expert_params_mapping`` and is ordered
-        ``[e=0,w1, e=0,w2, e=0,w3, e=1,w1, ...]`` (non-gated MoE has 2
-        entries per expert instead of 3). When the module is a 2D
-        ``FusedMoEWithLoRA`` with EP enabled, we slice the list to the
-        contiguous block of experts owned by this rank so the downstream
-        ``pack_moe`` call only consumes local weights and produces a
-        tensor sized to ``local_num_experts`` directly.
-
-        Returns the original list unchanged for non-MoE modules, the 3D
-        MoE path (handled separately by ``_stack_moe_lora_weights``),
-        modules without EP, or layouts we cannot cleanly partition.
-        """
+        """Pack expert-major sub-modules in resident local-slot order."""
         module = self.modules.get(module_name)
         if not isinstance(module, FusedMoEWithLoRA):
             return new_module_names
@@ -1084,37 +1331,89 @@ class LoRAModelManager:
             return new_module_names
         if not getattr(module, "use_ep", False):
             return new_module_names
-        global_num_experts = module.global_num_experts
-        local_num_experts = module.local_num_experts
-        ep_rank = module.ep_rank
-        if global_num_experts <= 0 or len(new_module_names) % global_num_experts != 0:
+        if getattr(module, "enable_moe_shared_loras", False):
             return new_module_names
-        per_expert = len(new_module_names) // global_num_experts
-        start = ep_rank * local_num_experts * per_expert
-        end = start + local_num_experts * per_expert
-        return new_module_names[start:end]
 
-    def _build_moe_ep_load_spec(self) -> MoEEPLoadSpec | None:
-        """
-        Per-rank slicing metadata for 2D FusedMoE LoRA modules.
-        """
-        if not self._use_ep or not self._is_moe:
+        global_num_experts = module.global_num_experts
+        if (
+            global_num_experts <= 0
+            or not new_module_names
+            or len(new_module_names) % global_num_experts != 0
+        ):
+            raise ValueError(
+                "Cannot partition the expert-major LoRA module list across "
+                f"{global_num_experts} global experts: "
+                f"{len(new_module_names)} entries."
+            )
+
+        per_expert = len(new_module_names) // global_num_experts
+        local_module_names: list[str] = []
+        for expert_id in self._local_expert_ids_for_module(module):
+            start = expert_id * per_expert
+            local_module_names.extend(new_module_names[start : start + per_expert])
+        return local_module_names
+
+    def _build_moe_load_spec(self) -> MoEEPLoadSpec | None:
+        """Build loading metadata from the resident universal 2D MoE wrapper."""
+        if not self._is_moe:
             return None
-        module = next(
-            (
-                m
-                for m in self.modules.values()
-                if isinstance(m, FusedMoEWithLoRA)
-                and not isinstance(m, FusedMoE3DWithLoRA)
-            ),
-            None,
+        moe_modules = [
+            (name, module)
+            for name, module in self.modules.items()
+            if isinstance(module, FusedMoEWithLoRA)
+            and not isinstance(module, FusedMoE3DWithLoRA)
+        ]
+        if not moe_modules:
+            return None
+
+        module_name, module = moe_modules[0]
+        ep_size = module.moe_config.moe_parallel_config.ep_size
+        local_expert_ids = self._ordered_local_expert_ids(module)
+        load_shape = (
+            module.ep_rank,
+            ep_size,
+            module.local_num_experts,
+            module.global_num_experts,
+            module.tp_rank,
+            module.tp_size,
+            module.fully_sharded,
+            module.hidden_size,
+            module.intermediate_size_per_partition,
+            local_expert_ids,
         )
-        if module is None:
-            return None
+        for other_name, other_module in moe_modules[1:]:
+            other_ep_size = other_module.moe_config.moe_parallel_config.ep_size
+            other_local_expert_ids = self._ordered_local_expert_ids(other_module)
+            other_load_shape = (
+                other_module.ep_rank,
+                other_ep_size,
+                other_module.local_num_experts,
+                other_module.global_num_experts,
+                other_module.tp_rank,
+                other_module.tp_size,
+                other_module.fully_sharded,
+                other_module.hidden_size,
+                other_module.intermediate_size_per_partition,
+                other_local_expert_ids,
+            )
+            if other_load_shape != load_shape:
+                raise ValueError(
+                    "All 2D FusedMoEWithLoRA modules must share one load "
+                    f"layout, but {module_name!r} has {load_shape} and "
+                    f"{other_name!r} has {other_load_shape}."
+                )
+
         return MoEEPLoadSpec(
             ep_rank=module.ep_rank,
+            ep_size=ep_size,
             local_num_experts=module.local_num_experts,
             global_num_experts=module.global_num_experts,
+            tp_rank=module.tp_rank,
+            tp_size=module.tp_size,
+            fully_sharded=module.fully_sharded,
+            hidden_size=module.hidden_size,
+            intermediate_size_per_partition=module.intermediate_size_per_partition,
+            local_expert_ids=local_expert_ids,
         )
 
     def _get_lora_layer_weights(

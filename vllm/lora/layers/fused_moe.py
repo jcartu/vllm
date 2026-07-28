@@ -40,7 +40,8 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
         routed_experts = self.base_layer.routed_experts
         routed_experts.lora_base_layer_prefix = "base_layer."
-        assert not routed_experts.quant_method.is_monolithic, (
+        quant_method = routed_experts.quant_method
+        assert not quant_method.is_monolithic, (
             "Monolithic kernels are not supported for Fused MoE LoRA."
         )
 
@@ -66,8 +67,21 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.n_slices = self.local_num_experts * (self._w13_slices + 1)
 
         routed_experts._ensure_moe_quant_config_init()
-        if getattr(routed_experts.quant_method, "supports_internal_mk", False):
-            moe_kernel = routed_experts.quant_method.moe_kernel
+        self._internal_lora_quant_method = None
+        if getattr(quant_method, "supports_internal_lora", False):
+            set_lora_context = getattr(quant_method, "set_lora_context", None)
+            if not callable(set_lora_context):
+                raise TypeError(
+                    f"{type(quant_method).__name__} advertises internal LoRA "
+                    "support but does not implement set_lora_context()."
+                )
+            # The quant method owns the adapter-aware execution stages. Keep it
+            # installed so base-only batches retain its exact legacy path.
+            self._internal_lora_quant_method = quant_method
+            self._moe_kernel = None
+            return
+        if getattr(quant_method, "supports_internal_mk", False):
+            moe_kernel = quant_method.moe_kernel
             assert moe_kernel is not None, (
                 "Fused MoE quant method must provide a moe_kernel."
             )
@@ -231,14 +245,19 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         )
 
     def _ep_check(self):
+        parallel_config = self.moe_config.moe_parallel_config
+        if getattr(parallel_config, "enable_eplb", False):
+            raise ValueError(
+                "Fused MoE LoRA does not support EPLB because expert remapping "
+                "would invalidate rank-local adapter ownership."
+            )
         if self.use_ep:
-            moe_config = self.moe_config
-            all2all_backend = moe_config.moe_parallel_config.all2all_backend
+            all2all_backend = parallel_config.all2all_backend
             assert all2all_backend == "allgather_reducescatter", (
                 "Fused MoE LoRA with EP currently only supports "
                 f"all2all_backend='allgather_reducescatter', got '{all2all_backend}'."
             )
-            assert not moe_config.moe_parallel_config.is_sequence_parallel
+            assert not parallel_config.is_sequence_parallel
 
     def _verify_ep_fs(self, lora_config: LoRAConfig):
         # EP and fully_sharded LoRA both partition along the same TP group —
@@ -302,32 +321,100 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                         self.w13_lora_b_stacked[1][lora_id][experts_id]
                     )
 
-    def _slice_w13_a(self, w13_lora_a: torch.Tensor) -> torch.Tensor:
-        """
-        Applies to FusedMoEWithLoRA and FusedMoE3DWithLoRA
-        """
+    def _slice_tp_dimension(
+        self,
+        tensor: torch.Tensor,
+        dim: int,
+        local_size: int,
+        factor_name: str,
+    ) -> torch.Tensor:
+        """Return a local factor unchanged, or a view of its full TP source."""
+        if tensor.ndim != 3:
+            raise ValueError(
+                f"{factor_name} must be a 3D expert tensor, got shape "
+                f"{tuple(tensor.shape)}."
+            )
+        source_size = tensor.shape[dim]
+        if source_size == local_size:
+            return tensor
+        if source_size % self.tp_size != 0:
+            raise ValueError(
+                f"{factor_name} dimension {dim} has size {source_size}, which "
+                f"is not divisible by tp_size={self.tp_size}."
+            )
+        shard_size = source_size // self.tp_size
+        if shard_size != local_size:
+            raise ValueError(
+                f"{factor_name} dimension {dim} must be either the resident "
+                f"local size {local_size} or the full source size "
+                f"{local_size * self.tp_size}, got {source_size}."
+            )
+        return tensor.narrow(dim, self.tp_rank * shard_size, shard_size)
+
+    def _slice_w13_a(
+        self,
+        w13_lora_a: torch.Tensor,
+        w13_lora_b: torch.Tensor,
+    ) -> torch.Tensor:
+        """Normalize full or rank-local gate/up LoRA-A using its paired B."""
+        if w13_lora_a.ndim != 3:
+            raise ValueError(
+                "gate/up LoRA-A must be a 3D expert tensor, got shape "
+                f"{tuple(w13_lora_a.shape)}."
+            )
+        if w13_lora_b.ndim != 3:
+            raise ValueError(
+                "gate/up LoRA-B must be a 3D expert tensor, got shape "
+                f"{tuple(w13_lora_b.shape)}."
+            )
+        if w13_lora_a.shape[2] != self.hidden_size:
+            raise ValueError(
+                "gate/up LoRA-A input dimension must match hidden_size="
+                f"{self.hidden_size}, got {w13_lora_a.shape[2]}."
+            )
+
+        actual_rank = w13_lora_b.shape[2]
+        max_rank = self.w13_lora_b_stacked[0].shape[3]
+        if not 0 < actual_rank <= max_rank:
+            raise ValueError(
+                "gate/up LoRA-B rank must be positive and no larger than the "
+                f"configured capacity {max_rank}, got {actual_rank}."
+            )
+
+        source_rank = w13_lora_a.shape[1]
         if self.tp_size == 1 or not self.fully_sharded:
+            if source_rank != actual_rank:
+                raise ValueError(
+                    "gate/up LoRA-A rank must match its paired LoRA-B rank "
+                    f"{actual_rank}, got {source_rank}."
+                )
             return w13_lora_a
 
-        # w13_lora_a shape (num_experts,rank,input_size)
-        current_lora_rank = w13_lora_a.shape[1]
-        assert current_lora_rank % self.tp_size == 0
-        # Based on S-LoRA, we slice W13/W1/W3 A along the rank dim.
-        shard_size = self.w13_lora_a_stacked[0].shape[2]
-        start_idx = self.tp_rank * shard_size
-        end_idx = (self.tp_rank + 1) * shard_size
-        return w13_lora_a[:, start_idx:end_idx, :]
+        if actual_rank % self.tp_size != 0:
+            raise ValueError(
+                f"gate/up LoRA rank {actual_rank} must be divisible by "
+                f"tp_size={self.tp_size} for fully-sharded LoRA."
+            )
+        local_rank = actual_rank // self.tp_size
+        if source_rank == local_rank:
+            return w13_lora_a
+        if source_rank == actual_rank:
+            return w13_lora_a.narrow(1, self.tp_rank * local_rank, local_rank)
+        raise ValueError(
+            "gate/up LoRA-A rank dimension must be either the paired full "
+            f"rank {actual_rank} or its exact local rank {local_rank}, got "
+            f"{source_rank}."
+        )
 
     def _slice_w13_b(self, w13_lora_b: torch.Tensor):
         if self.tp_size == 1:
             return w13_lora_b
-
-        # w13_lora_b shape (num_experts,output_size,rank)
-        shard_size = self.intermediate_size_per_partition
-        start_idx = self.tp_rank * shard_size
-        end_idx = (self.tp_rank + 1) * shard_size
-
-        return w13_lora_b[:, start_idx:end_idx, :]
+        return self._slice_tp_dimension(
+            w13_lora_b,
+            dim=1,
+            local_size=self.intermediate_size_per_partition,
+            factor_name="gate/up LoRA-B",
+        )
 
     def _slice_w2_a(self, w2_lora_a: torch.Tensor) -> torch.Tensor:
         """
@@ -335,12 +422,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         """
         if self.tp_size == 1:
             return w2_lora_a
-        # w2_lora_a shape (num_experts,rank,input_size)
-        shard_size = self.intermediate_size_per_partition
-        start_idx = self.tp_rank * shard_size
-        end_idx = (self.tp_rank + 1) * shard_size
-
-        return w2_lora_a[:, :, start_idx:end_idx]
+        return self._slice_tp_dimension(
+            w2_lora_a,
+            dim=2,
+            local_size=self.intermediate_size_per_partition,
+            factor_name="down LoRA-A",
+        )
 
     def _slice_w2_b(self, w2_lora_b: torch.Tensor) -> torch.Tensor:
         """
@@ -348,13 +435,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         """
         if self.tp_size == 1 or not self.fully_sharded:
             return w2_lora_b
-        # Based on S-LoRA, we slice W2 B along the hidden_size dim.
-        # w2_lora_b shape (num_experts,output_size,rank)
-        shard_size = self.w2_lora_b_stacked[0].shape[2]
-        start_idx = self.tp_rank * shard_size
-        end_idx = (self.tp_rank + 1) * shard_size
-
-        return w2_lora_b[:, start_idx:end_idx, :]
+        return self._slice_tp_dimension(
+            w2_lora_b,
+            dim=1,
+            local_size=self.w2_lora_b_stacked[0].shape[2],
+            factor_name="down LoRA-B",
+        )
 
     def _match_expert_dim(
         self, src: torch.Tensor, buffer: torch.Tensor
@@ -396,7 +482,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         assert isinstance(lora_b, list)
 
         self.reset_lora(index)
-        self.adapter_enabled[index] = 1
 
         w1_lora_a, w2_lora_a, w3_lora_a = lora_a
         w1_lora_b, w2_lora_b, w3_lora_b = lora_b
@@ -417,32 +502,32 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         w3_lora_b = self._match_expert_dim(w3_lora_b, self.w13_lora_b_stacked[-1])
         w2_lora_b = self._match_expert_dim(w2_lora_b, self.w2_lora_b_stacked[0])
 
-        slliced_w1_lora_a = self._slice_w13_a(w1_lora_a)
-        slliced_w1_lora_b = self._slice_w13_b(w1_lora_b)
+        sliced_w1_lora_a = self._slice_w13_a(w1_lora_a, w1_lora_b)
+        sliced_w1_lora_b = self._slice_w13_b(w1_lora_b)
 
         sliced_w2_lora_a = self._slice_w2_a(w2_lora_a)
         sliced_w2_lora_b = self._slice_w2_b(w2_lora_b)
 
         self.w13_lora_a_stacked[0][
-            index, :, : slliced_w1_lora_a.shape[1], : slliced_w1_lora_a.shape[2]
-        ].copy_(slliced_w1_lora_a, non_blocking=True)
+            index, :, : sliced_w1_lora_a.shape[1], : sliced_w1_lora_a.shape[2]
+        ].copy_(sliced_w1_lora_a, non_blocking=True)
 
         self.w13_lora_b_stacked[0][
-            index, :, : slliced_w1_lora_b.shape[1], : slliced_w1_lora_b.shape[2]
-        ].copy_(slliced_w1_lora_b, non_blocking=True)
+            index, :, : sliced_w1_lora_b.shape[1], : sliced_w1_lora_b.shape[2]
+        ].copy_(sliced_w1_lora_b, non_blocking=True)
 
         # Only copy w3 (up_proj) for gated MoE (_w13_slices == 2)
         if self._w13_slices == 2:
-            slliced_w3_lora_a = self._slice_w13_a(w3_lora_a)
-            slliced_w3_lora_b = self._slice_w13_b(w3_lora_b)
+            sliced_w3_lora_a = self._slice_w13_a(w3_lora_a, w3_lora_b)
+            sliced_w3_lora_b = self._slice_w13_b(w3_lora_b)
 
             self.w13_lora_a_stacked[1][
-                index, :, : slliced_w3_lora_a.shape[1], : slliced_w3_lora_a.shape[2]
-            ].copy_(slliced_w3_lora_a, non_blocking=True)
+                index, :, : sliced_w3_lora_a.shape[1], : sliced_w3_lora_a.shape[2]
+            ].copy_(sliced_w3_lora_a, non_blocking=True)
 
             self.w13_lora_b_stacked[1][
-                index, :, : slliced_w3_lora_b.shape[1], : slliced_w3_lora_b.shape[2]
-            ].copy_(slliced_w3_lora_b, non_blocking=True)
+                index, :, : sliced_w3_lora_b.shape[1], : sliced_w3_lora_b.shape[2]
+            ].copy_(sliced_w3_lora_b, non_blocking=True)
 
         self.w2_lora_a_stacked[0][
             index, :, : sliced_w2_lora_a.shape[1], : sliced_w2_lora_a.shape[2]
@@ -451,10 +536,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.w2_lora_b_stacked[0][
             index, :, : sliced_w2_lora_b.shape[1], : sliced_w2_lora_b.shape[2]
         ].copy_(sliced_w2_lora_b, non_blocking=True)
+        self.adapter_enabled[index] = 1
 
     def set_mapping(self, punica_wrapper):
         super().set_mapping(punica_wrapper)
         lora_context = self._build_lora_context()
+        if self._internal_lora_quant_method is not None:
+            self._internal_lora_quant_method.set_lora_context(lora_context)
+            return
         fused_experts = self._moe_kernel.fused_experts
         assert isinstance(fused_experts, LoRAExpertsMixin), (
             f"{type(fused_experts).__name__} does not support LoRA context setup."
@@ -595,12 +684,11 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         assert len(lora_a) == len(lora_b) == 2
 
         self.reset_lora(index)
-        self.adapter_enabled[index] = 1
 
         w13_lora_a, w2_lora_a = lora_a
         w13_lora_b, w2_lora_b = lora_b
 
-        sliced_w13_lora_a = self._slice_w13_a(w13_lora_a)
+        sliced_w13_lora_a = self._slice_w13_a(w13_lora_a, w13_lora_b)
         sliced_w13_lora_b = self._slice_w13_b(w13_lora_b)
 
         sliced_w2_lora_a = self._slice_w2_a(w2_lora_a)
@@ -619,6 +707,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         self.w2_lora_b_stacked[0][
             index, :, : sliced_w2_lora_b.shape[1], : sliced_w2_lora_b.shape[2]
         ].copy_(sliced_w2_lora_b, non_blocking=True)
+        self.adapter_enabled[index] = 1
 
     @property
     def w13_input_size(self):

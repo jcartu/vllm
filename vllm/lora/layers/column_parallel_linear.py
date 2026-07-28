@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-
 import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
@@ -19,6 +18,8 @@ from vllm.platforms import current_platform
 
 from .base_linear import BaseLinearLayerWithLoRA
 from .utils import _fully_sharded_can_replace, _not_fully_sharded_can_replace
+
+_MLA_KV_B_LORA_RANK = 16
 
 
 def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
@@ -100,6 +101,10 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         self.output_size = self.base_layer.output_size_per_partition
         # There is only one LoRA layer
         self.n_slices = 1
+        self._is_mla_kv_b_proj = base_layer.prefix.rpartition(".")[-1] == "kv_b_proj"
+        self._mla_kv_b_lora_a_stacked: torch.Tensor | None = None
+        self._mla_kv_b_adapter_enabled: torch.Tensor | None = None
+        self._mla_kv_b_adapter_enabled_cpu: list[bool] = []
 
     def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
         return lora_a
@@ -128,6 +133,237 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
             end_idx = (self.tp_rank + 1) * shard_size
             lora_b = lora_b[start_idx:end_idx, :]
         return lora_b
+
+    def get_dummy_lora_geometry(self) -> tuple[int, int, int] | None:
+        """Return exact ``(rank, input rows, output rows)`` for MLA warmup."""
+        if not self._is_mla_kv_b_proj:
+            return None
+        return (
+            _MLA_KV_B_LORA_RANK,
+            self.input_size,
+            self.output_size * self.tp_size,
+        )
+
+    def create_lora_weights(
+        self,
+        max_loras: int,
+        lora_config: LoRAConfig,
+        model_config: PretrainedConfig | None = None,
+    ) -> None:
+        super().create_lora_weights(max_loras, lora_config, model_config)
+        if not self._is_mla_kv_b_proj:
+            return
+        self._mla_kv_b_adapter_enabled = torch.zeros(
+            max_loras, dtype=torch.bool, device=self.device
+        )
+        self._mla_kv_b_adapter_enabled_cpu = [False] * max_loras
+        if lora_config.fully_sharded_loras:
+            self._mla_kv_b_lora_a_stacked = torch.zeros(
+                max_loras,
+                1,
+                lora_config.max_lora_rank,
+                self.input_size,
+                dtype=lora_config.lora_dtype,
+                device=self.device,
+            )
+        else:
+            self._mla_kv_b_lora_a_stacked = self.lora_a_stacked[0]
+
+    def reset_lora(self, index: int):
+        super().reset_lora(index)
+        if not self._is_mla_kv_b_proj:
+            return
+        full_a = self._mla_kv_b_lora_a_stacked
+        if full_a is not None and full_a is not self.lora_a_stacked[0]:
+            full_a[index] = 0
+        if self._mla_kv_b_adapter_enabled is not None:
+            self._mla_kv_b_adapter_enabled[index] = False
+        if self._mla_kv_b_adapter_enabled_cpu:
+            self._mla_kv_b_adapter_enabled_cpu[index] = False
+
+    def set_lora(
+        self,
+        index: int,
+        lora_a: torch.Tensor | list[torch.Tensor],
+        lora_b: torch.Tensor | list[torch.Tensor],
+    ):
+        if not self._is_mla_kv_b_proj:
+            return super().set_lora(index, lora_a, lora_b)
+        if not isinstance(lora_a, torch.Tensor) or not isinstance(lora_b, torch.Tensor):
+            raise ValueError("Absorbed MLA kv_b LoRA requires one A/B factor pair.")
+        expected_b_rows = self.output_size * self.tp_size
+        if (
+            self.lora_config.max_lora_rank != _MLA_KV_B_LORA_RANK
+            or self.lora_config.lora_dtype != torch.bfloat16
+            or lora_a.dtype != torch.bfloat16
+            or lora_b.dtype != torch.bfloat16
+            or tuple(lora_a.shape) != (_MLA_KV_B_LORA_RANK, self.input_size)
+            or tuple(lora_b.shape) != (expected_b_rows, _MLA_KV_B_LORA_RANK)
+        ):
+            raise ValueError(
+                "Absorbed MLA kv_b LoRA supports exact BF16 rank-16 factors; "
+                f"got A={tuple(lora_a.shape)}/{lora_a.dtype}, "
+                f"B={tuple(lora_b.shape)}/{lora_b.dtype}."
+            )
+        super().set_lora(index, lora_a, lora_b)
+        full_a = self._mla_kv_b_lora_a_stacked
+        enabled = self._mla_kv_b_adapter_enabled
+        if full_a is None or enabled is None:
+            raise RuntimeError("MLA kv_b LoRA storage was not initialized.")
+        if full_a is not self.lora_a_stacked[0]:
+            full_a[index, 0].copy_(lora_a, non_blocking=True)
+        enabled[index] = True
+        self._mla_kv_b_adapter_enabled_cpu[index] = True
+
+    def is_mla_kv_b_lora_active(self) -> bool:
+        if not self._is_mla_kv_b_proj or not self._mla_kv_b_adapter_enabled_cpu:
+            return False
+        active_slots = self.punica_wrapper.active_lora_indices
+        if not any(self._mla_kv_b_adapter_enabled_cpu[index] for index in active_slots):
+            return False
+        metadata = getattr(self.punica_wrapper, "token_mapping_meta", None)
+        if metadata is None:
+            if getattr(self.punica_wrapper, "no_lora", False):
+                return False
+            raise NotImplementedError(
+                "Absorbed MLA kv_b LoRA is unsupported by this Punica backend."
+            )
+        return not bool(metadata.no_lora_flag_cpu.item())
+
+    def project_mla_kv_b(
+        self,
+        kv_c_normed: torch.Tensor,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+        *,
+        token_mapping_offset: int = 0,
+        token_to_seq: torch.Tensor | None = None,
+        prefill_query_start_loc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project MLA compressed KV with the authoritative per-token LoRA map."""
+        base_result = self.base_layer(kv_c_normed)
+        output = base_result[0] if isinstance(base_result, tuple) else base_result
+        if not self.is_mla_kv_b_lora_active():
+            return output
+        if kv_c_normed.ndim != 2 or output.ndim != 2:
+            raise ValueError("MLA kv_b projection expects rank-two activations.")
+        head_stride = qk_nope_head_dim + v_head_dim
+        if (
+            head_stride <= 0
+            or self.output_size % head_stride != 0
+            or output.shape != (kv_c_normed.shape[0], self.output_size)
+        ):
+            raise ValueError(
+                "MLA kv_b projection has incompatible token/head geometry."
+            )
+        if not output.is_contiguous():
+            raise ValueError("MLA kv_b projection output must be contiguous.")
+        full_a = self._mla_kv_b_lora_a_stacked
+        enabled = self._mla_kv_b_adapter_enabled
+        if full_a is None or enabled is None:
+            raise RuntimeError("MLA kv_b LoRA storage was not initialized.")
+        num_heads = self.output_size // head_stride
+        expanded_input = kv_c_normed.unsqueeze(1).expand(-1, num_heads, -1)
+        output_by_head = output.view(-1, num_heads, head_stride)
+
+        if (token_to_seq is None) != (prefill_query_start_loc is None):
+            raise ValueError(
+                "MLA context projection requires both token-to-sequence and "
+                "query-start metadata."
+            )
+        if token_to_seq is None:
+            apply = getattr(self.punica_wrapper, "add_mla_kv_b_lora_projection", None)
+            if not callable(apply):
+                raise NotImplementedError(
+                    "The selected Punica backend cannot project MLA kv_b LoRA."
+                )
+            apply(
+                expanded_input,
+                output_by_head,
+                full_a,
+                self.lora_b_stacked[0],
+                enabled,
+                token_mapping_offset,
+                qk_nope_head_dim,
+                v_head_dim,
+            )
+        else:
+            assert prefill_query_start_loc is not None
+            apply_context = getattr(
+                self.punica_wrapper,
+                "add_mla_kv_b_lora_context_projection",
+                None,
+            )
+            if not callable(apply_context):
+                raise NotImplementedError(
+                    "The selected Punica backend cannot project cached MLA "
+                    "context with LoRA."
+                )
+            apply_context(
+                expanded_input,
+                output_by_head,
+                full_a,
+                self.lora_b_stacked[0],
+                token_to_seq,
+                prefill_query_start_loc,
+                enabled,
+                token_mapping_offset,
+                qk_nope_head_dim,
+                v_head_dim,
+            )
+        return output
+
+    def apply_mla_kv_b_lora_query(
+        self,
+        q_nope: torch.Tensor,
+        output: torch.Tensor,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        apply = getattr(self.punica_wrapper, "add_mla_kv_b_lora_query", None)
+        if not callable(apply):
+            raise NotImplementedError(
+                "The selected Punica backend cannot correct absorbed MLA queries."
+            )
+        full_a = self._mla_kv_b_lora_a_stacked
+        enabled = self._mla_kv_b_adapter_enabled
+        if full_a is None or enabled is None:
+            raise RuntimeError("MLA kv_b LoRA storage was not initialized.")
+        apply(
+            q_nope,
+            output,
+            full_a,
+            self.lora_b_stacked[0],
+            enabled,
+            qk_nope_head_dim,
+            v_head_dim,
+        )
+
+    def apply_mla_kv_b_lora_value(
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+        qk_nope_head_dim: int,
+        v_head_dim: int,
+    ) -> None:
+        apply = getattr(self.punica_wrapper, "add_mla_kv_b_lora_value", None)
+        if not callable(apply):
+            raise NotImplementedError(
+                "The selected Punica backend cannot correct absorbed MLA values."
+            )
+        full_a = self._mla_kv_b_lora_a_stacked
+        enabled = self._mla_kv_b_adapter_enabled
+        if full_a is None or enabled is None:
+            raise RuntimeError("MLA kv_b LoRA storage was not initialized.")
+        apply(
+            attn_output,
+            output,
+            full_a,
+            self.lora_b_stacked[0],
+            enabled,
+            qk_nope_head_dim,
+            v_head_dim,
+        )
 
     def forward(
         self, input_: torch.Tensor

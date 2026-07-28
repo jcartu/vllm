@@ -60,8 +60,15 @@ def test_moe_lora_ep2_real_qwen3moe(qwen3moe_lora_files, ep_rank):
     # Sliced load: only this rank's experts; non-expert LoRA is untouched.
     spec = MoEEPLoadSpec(
         ep_rank=ep_rank,
+        ep_size=2,
         local_num_experts=LOCAL_NUM_EXPERTS,
         global_num_experts=GLOBAL_NUM_EXPERTS,
+        local_expert_ids=tuple(
+            range(
+                ep_rank * LOCAL_NUM_EXPERTS,
+                (ep_rank + 1) * LOCAL_NUM_EXPERTS,
+            )
+        ),
     )
     sliced = _load(
         qwen3moe_lora_files,

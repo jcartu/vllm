@@ -164,6 +164,8 @@ class PunicaWrapperBase(PunicaWrapperABC):
         self.batch_size: int = -1
         self.is_prefill = False
         self.no_lora = False
+        self.active_lora_ids: frozenset[int] = frozenset()
+        self.active_lora_indices: frozenset[int] = frozenset()
 
     def _update_base_metadata(
         self,
@@ -190,6 +192,18 @@ class PunicaWrapperBase(PunicaWrapperABC):
             extra_vocab_size,
             self.device,
         )
+        # Mapping tuples are host-resident. Retain both adapter ids and their
+        # resident slots so layer-specific gates do not synchronize CUDA
+        # metadata; zero and negative entries are base-only sentinels.
+        self.active_lora_ids = frozenset(
+            lora_id for lora_id in mapping.index_mapping if lora_id > 0
+        )
+        self.active_lora_indices = frozenset(
+            index
+            for index, lora_id in enumerate(lora_index_to_id)
+            if lora_id in self.active_lora_ids
+        )
+        self.no_lora = not self.active_lora_ids
         self._token_lora_indices[: base_indices.shape[0]].copy_(base_indices)
         self._sampler_indices[: sampler_indices.shape[0]].copy_(sampler_indices)
         self._sampler_indices_padded[: sampler_indices_padded.shape[0]].copy_(
@@ -556,9 +570,12 @@ class PunicaWrapperBase(PunicaWrapperABC):
         tp_rank: int,
         use_tuned_config: bool,
         add_inputs: bool = True,
+        mul_routed_weight: bool = True,
     ) -> None:
         """Apply w2 LoRA to y (intermediate_cache3) in-place before moe_sum.
 
-        Reuses routing tensors returned by add_lora_w13.
+        Reuses routing tensors returned by add_lora_w13. Router weights are
+        multiplied by default; callers that perform a later weighted route sum
+        must pass ``mul_routed_weight=False``.
         """
         raise NotImplementedError

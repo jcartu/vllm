@@ -82,6 +82,7 @@ def test_mla_post_load_preallocates_quantized_absorbed_weights(monkeypatch):
     layer.is_aiter_triton_fp8_bmm_enabled = False
     layer.quant_config = None
     layer.layer_name = "test"
+    layer.kv_cache_dtype = "auto"
     dequantized = torch.arange(28.0, dtype=torch.float32).reshape(14, 2)
     events = []
     preallocated = []
@@ -385,6 +386,7 @@ def test_b12x_absorb_bmm_unsupported_pack_uses_materialized_pair(monkeypatch):
     layer.is_aiter_triton_fp8_bmm_enabled = False
     layer.quant_config = None
     layer.layer_name = "test"
+    layer.kv_cache_dtype = "auto"
 
     monkeypatch.setattr(mla_attention_module, "_b12x_absorb_bmm_enabled", lambda: True)
     monkeypatch.setattr(
@@ -622,6 +624,7 @@ def test_fused_mla_query_dispatch_uses_backend_workspace(monkeypatch):
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer._q_scale = torch.ones(1, dtype=torch.float32)
+    layer.kv_b_proj = SimpleNamespace()
     layer._b12x_absorb_uk_rhs = (
         torch.empty((8, 192, 512), dtype=torch.float8_e4m3fn),
         torch.empty((8, 192, 16), dtype=torch.uint8),
@@ -663,6 +666,7 @@ def test_fused_mla_query_dispatch_preserves_unsupported_fallback(monkeypatch):
     layer._fused_mla_query_output_dtype = torch.bfloat16
     layer.kv_lora_rank = 512
     layer.impl = SimpleNamespace()
+    layer.kv_b_proj = SimpleNamespace()
     layer._b12x_absorb_uk_rhs = (
         torch.empty((11, 192, 512), dtype=torch.float8_e4m3fn),
         torch.empty((11, 192, 16), dtype=torch.uint8),
@@ -688,6 +692,7 @@ def test_fused_mla_query_dispatch_uses_temporary_when_backend_rejects_direct_out
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer._q_scale = torch.ones(1, dtype=torch.float32)
+    layer.kv_b_proj = SimpleNamespace()
     layer._b12x_absorb_uk_rhs = (
         torch.empty((8, 192, 512), dtype=torch.float8_e4m3fn),
         torch.empty((8, 192, 16), dtype=torch.uint8),
@@ -727,6 +732,7 @@ def test_bf16_fused_mla_query_dispatch_supports_tp6_dcp_temporary(monkeypatch):
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer._q_scale = torch.ones(1, dtype=torch.float32)
+    layer.kv_b_proj = SimpleNamespace()
     layer.W_UK_T = torch.empty((11, 192, 512), dtype=torch.bfloat16)
     workspace_calls = []
     layer.impl = SimpleNamespace(
@@ -1207,8 +1213,10 @@ def test_mla_query_absorb_safe_bmm_fallback_materializes_input(monkeypatch):
     layer.is_aiter_triton_fp4_bmm_enabled = False
     layer.is_aiter_triton_fp8_bmm_enabled = False
     layer.W_UK_T = torch.ones((2, 4, 3), dtype=torch.bfloat16)
+    layer.kv_b_proj = SimpleNamespace()
 
-    def fake_v_up_proj(x, out):
+    def fake_v_up_proj(x, out, *, kv_b_lora_active):
+        assert kv_b_lora_active is False
         out.copy_(x.reshape(out.shape))
 
     layer._v_up_proj = fake_v_up_proj
@@ -1552,6 +1560,8 @@ class MockMLAAttentionLayer(MLAAttention):
                 kv_cache,
                 attn_metadata,
                 self._k_scale,
+                self.impl.kv_b_proj,
+                num_decode_tokens,
                 output=output[num_decode_tokens:],
             )
 

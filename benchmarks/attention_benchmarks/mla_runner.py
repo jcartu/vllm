@@ -945,6 +945,8 @@ def _run_single_benchmark(
                 kv_cache,
                 metadata,
                 prefill_inputs["k_scale"],
+                impl.kv_b_proj,
+                0,
                 prefill_fp8_output if fused_output else prefill_inputs["output"],
             )
             if fused_output:
